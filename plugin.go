@@ -43,7 +43,8 @@ type pluginConfig struct {
 	JevTimeoutMS        int     `yaml:"jev_timeout_ms"`
 	// RefusalFallback is opt-in: each entry registers an alias model that runs
 	// on a primary model and falls back only on a safety refusal.
-	RefusalFallback []refusalFallbackAlias `yaml:"refusal_fallback"`
+	RefusalFallback   []refusalFallbackAlias `yaml:"refusal_fallback"`
+	TechnicalFailover []refusalFallbackAlias `yaml:"technical_failover"`
 	// Prices (US$ per 1M tokens) win over the models.yaml cost for the
 	// dashboard's cost estimate; StatsDir holds one JSON file per day.
 	Prices   map[string]modelPrice `yaml:"prices"`
@@ -206,6 +207,7 @@ func configure(raw []byte) error {
 		cfg.StatsDir = defaultStatsDir
 	}
 	cfg.RefusalFallback = normalizeRefusalFallback(cfg.RefusalFallback)
+	cfg.TechnicalFailover = normalizeTechnical(cfg)
 	watch, err := table.Watch(cfg.TablePath)
 	state.mu.Lock()
 	state.cfg = cfg
@@ -241,7 +243,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             "auto-router",
-			Version:          "0.4.1",
+			Version:          "0.5.0",
 			Author:           "kamushadenes",
 			GitHubRepository: "https://github.com/kamushadenes/cpa-plugin-auto-router",
 			ConfigFields: []pluginapi.ConfigField{
@@ -255,6 +257,7 @@ func pluginRegistration() registration {
 				{Name: "snippet_chars", Type: pluginapi.ConfigFieldTypeInteger, Description: "Maximum user snippet size."},
 				{Name: "jev_timeout_ms", Type: pluginapi.ConfigFieldTypeInteger, Description: "Jev request timeout in milliseconds."},
 				{Name: "refusal_fallback", Type: pluginapi.ConfigFieldTypeString, Description: "Aliases that retry a safety refusal on a fallback model; per-alias prose_refusal adds Jev-confirmed prose refusals on non-streaming requests."},
+				{Name: "technical_failover", Type: pluginapi.ConfigFieldTypeString, Description: "Ordered aliases for transient failures and empty answers only."},
 				{Name: "prices", Type: pluginapi.ConfigFieldTypeString, Description: "Dashboard prices in US$ per 1M tokens by model ID (input, output, cache_read, subscription); wins over the table cost."},
 				{Name: "stats_dir", Type: pluginapi.ConfigFieldTypeString, Description: "Directory for the dashboard's daily stats files (default plugins/auto-router/stats)."},
 			},
@@ -274,7 +277,7 @@ func pluginRegistration() registration {
 
 func modelRegistration() pluginapi.ModelRegistrationResponse {
 	cfg := loadedConfig()
-	models := make([]pluginapi.ModelInfo, 0, 1+len(cfg.RefusalFallback))
+	models := make([]pluginapi.ModelInfo, 0, 1+len(cfg.RefusalFallback)+len(cfg.TechnicalFailover))
 	models = append(models, pluginapi.ModelInfo{
 		ID:                         pluginIdentifier,
 		Object:                     "model",
@@ -284,16 +287,22 @@ func modelRegistration() pluginapi.ModelRegistrationResponse {
 		ContextLength:              1000000,
 		UserDefined:                true,
 	})
-	for _, alias := range cfg.RefusalFallback {
+	addAlias := func(alias refusalFallbackAlias, kind string) {
 		models = append(models, pluginapi.ModelInfo{
 			ID:                         alias.Alias,
 			Object:                     "model",
 			OwnedBy:                    pluginIdentifier,
-			DisplayName:                alias.Primary + " (refusal fallback: " + strings.Join(alias.Fallback, ", ") + ")",
+			DisplayName:                alias.Primary + " (" + kind + ": " + strings.Join(alias.Fallback, ", ") + ")",
 			SupportedGenerationMethods: []string{"chat"},
 			ContextLength:              1000000,
 			UserDefined:                true,
 		})
+	}
+	for _, alias := range cfg.RefusalFallback {
+		addAlias(alias, "refusal fallback")
+	}
+	for _, alias := range cfg.TechnicalFailover {
+		addAlias(alias, "technical failover")
 	}
 	return pluginapi.ModelRegistrationResponse{Provider: pluginIdentifier, Models: models}
 }
@@ -345,10 +354,13 @@ func routeModel(raw []byte) ([]byte, error) {
 		return okEnvelope(pluginapi.ModelRouteResponse{Handled: false})
 	}
 	requested := stripThinkingSuffix(req.RequestedModel)
-	// A refusal-fallback alias is served by this plugin without Jev: no
-	// classification, no session state, no pending route.
-	if _, ok := refusalAlias(cfg, requested); ok {
-		return okEnvelope(pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetSelf, Reason: refusalGuardReason})
+	// Direct aliases bypass Jev, session state and pending routes.
+	if alias, ok := directAlias(cfg, requested); ok {
+		reason := refusalGuardReason
+		if alias.technical {
+			reason = technicalReason
+		}
+		return okEnvelope(pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetSelf, Reason: reason})
 	}
 	if requested != pluginIdentifier {
 		return okEnvelope(pluginapi.ModelRouteResponse{Handled: false})

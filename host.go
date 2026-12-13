@@ -145,7 +145,10 @@ func execute(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	if alias, ok := refusalAlias(loadedConfig(), stripThinkingSuffix(req.Model)); ok {
+	if alias, ok := directAlias(loadedConfig(), stripThinkingSuffix(req.Model)); ok {
+		if alias.technical {
+			return executeTechnical(req, alias)
+		}
 		return executeRefusal(req, alias)
 	}
 	stats.tagTrace(req.Metadata, traceTag{router: true})
@@ -223,8 +226,8 @@ func executeStream(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	if alias, ok := refusalAlias(loadedConfig(), stripThinkingSuffix(req.Model)); ok {
-		return executeRefusalStream(req, alias)
+	if alias, ok := directAlias(loadedConfig(), stripThinkingSuffix(req.Model)); ok {
+		return executeAliasStream(req, alias)
 	}
 	stats.tagTrace(req.Metadata, traceTag{router: true})
 	pluginStreamID := strings.TrimSpace(req.StreamID)
@@ -420,9 +423,9 @@ func openHostStream(ctx context.Context, req rpcExecutorRequest, model string, b
 		return hostStreamReady{}, err
 	}
 	if response.StatusCode >= http.StatusBadRequest {
-		body := drainHostStreamErrorBody(response.StreamID)
+		body, complete := drainHostStreamErrorBody(response.StreamID)
 		_ = closeHostModelStream(response.StreamID)
-		return hostStreamReady{}, &hostStreamStatusError{status: response.StatusCode, body: body}
+		return hostStreamReady{}, &hostStreamStatusError{status: response.StatusCode, body: body, incomplete: !complete}
 	}
 	if strings.TrimSpace(response.StreamID) == "" {
 		return hostStreamReady{}, errors.New("host model stream has no stream id")
@@ -449,8 +452,9 @@ func openHostStream(ctx context.Context, req rpcExecutorRequest, model string, b
 // status so retry classification matches the non-streaming path, and its text
 // carries the body like the non-streaming status error.
 type hostStreamStatusError struct {
-	status int
-	body   []byte
+	status     int
+	body       []byte
+	incomplete bool
 }
 
 func (e *hostStreamStatusError) Error() string {
@@ -464,9 +468,9 @@ const hostStreamErrorBodyMaxBytes = 64 << 10
 // drainHostStreamErrorBody reads the body of an error-status host stream so the
 // open error carries it, as the non-streaming status error does. A read error
 // ends the body early.
-func drainHostStreamErrorBody(streamID string) []byte {
+func drainHostStreamErrorBody(streamID string) ([]byte, bool) {
 	if strings.TrimSpace(streamID) == "" {
-		return nil
+		return nil, true
 	}
 	var body []byte
 	for len(body) < hostStreamErrorBodyMaxBytes {
@@ -476,11 +480,18 @@ func drainHostStreamErrorBody(streamID string) []byte {
 		}
 		body = append(body, payload...)
 		if done {
-			break
+			return body, true
 		}
 	}
-	return body
+	return body, false
 }
+
+type streamChunkError struct {
+	message    string
+	hasPayload bool
+}
+
+func (e *streamChunkError) Error() string { return e.message }
 
 // readHostStreamChunk reads one chunk from a host model stream.
 func readHostStreamChunk(streamID string) ([]byte, bool, error) {
@@ -493,7 +504,7 @@ func readHostStreamChunk(streamID string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if chunk.Error != "" {
-		return nil, false, errors.New(chunk.Error)
+		return nil, false, &streamChunkError{message: chunk.Error, hasPayload: len(chunk.Payload) > 0}
 	}
 	return append([]byte(nil), chunk.Payload...), chunk.Done, nil
 }

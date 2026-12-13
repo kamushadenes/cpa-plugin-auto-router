@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Plugin 0.5.0 supports `technical_failover` aliases that retry transient failures and empty answers without retrying refusals (#36).
+
+### Fixed
+- Technical failover now retries explicit gateway timeouts when CLIProxyAPI omits the HTTP 504 status.
+- Technical failover stops on ambiguous request timeouts and permanent errors, even when the message suggests a retry (#38).
+- Null refusal and safety metadata no longer prevent failover on empty answers or before stream output (#38).
+
 ## [0.4.1] - 2026-11-28
 
 ### Fixed

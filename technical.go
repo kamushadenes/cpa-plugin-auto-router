@@ -1,0 +1,305 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/tidwall/gjson"
+)
+
+const technicalReason = "technical-failover"
+
+// A nested alias could invoke the classifier or a different retry policy.
+func normalizeTechnical(cfg pluginConfig) []refusalFallbackAlias {
+	entries := normalizeRefusalFallback(cfg.TechnicalFailover)
+	reserved := map[string]bool{pluginIdentifier: true}
+	for _, alias := range cfg.RefusalFallback {
+		reserved[alias.Alias] = true
+	}
+	nested := func(model string) bool {
+		name := stripThinkingSuffix(model)
+		return reserved[name] || slices.ContainsFunc(entries, func(a refusalFallbackAlias) bool { return a.Alias == name })
+	}
+	kept := make([]refusalFallbackAlias, 0, len(entries))
+	for _, entry := range entries {
+		if reserved[entry.Alias] || stripThinkingSuffix(entry.Alias) != entry.Alias || nested(entry.Primary) || slices.ContainsFunc(entry.Fallback, nested) {
+			continue
+		}
+		reserved[entry.Alias] = true
+		entry.technical = true
+		kept = append(kept, entry)
+	}
+	return kept
+}
+
+func technicalHeader(model string, failed []string) string {
+	header := model + ";" + technicalReason
+	if len(failed) == 0 {
+		return header
+	}
+	raw, _ := json.Marshal(failed)
+	return header + ";failed_from=" + string(raw)
+}
+
+func executeTechnical(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byte, error) {
+	chain := append([]string{alias.Primary}, alias.Fallback...)
+	format := requestFormat(req.SourceFormat)
+	for i := 0; ; i++ {
+		model := chain[i]
+		resp, err := executeAliasModel(req, model)
+		if err != nil {
+			if i < len(chain)-1 && technicalFailure(resp.StatusCode, resp.Body, err) {
+				continue
+			}
+			return errorEnvelope("executor_error", err.Error()), nil
+		}
+		if i < len(chain)-1 && resp.StatusCode >= 200 && resp.StatusCode < 300 && emptyTechnicalAnswer(format, resp.Body) {
+			continue
+		}
+		return aliasResponse(req, resp, technicalHeader(model, chain[:i]))
+	}
+}
+
+func startTechnicalStream(req rpcExecutorRequest, alias refusalFallbackAlias) (refusalGuardedStream, error) {
+	chain := append([]string{alias.Primary}, alias.Fallback...)
+	for i, model := range chain[:len(chain)-1] {
+		start, reason, err := guardAliasStream(req, model, false, true)
+		if reason == "" {
+			start.failed = chain[:i]
+			return start, err
+		}
+	}
+	last := chain[len(chain)-1]
+	ready, err := openHostStream(context.Background(), req, last, req.OriginalRequest)
+	return refusalGuardedStream{ready: ready, model: last, failed: chain[:len(chain)-1]}, err
+}
+
+// Host callbacks can lose the status. Accept only explicit transient errors;
+// a bare 500 or a client deadline does not establish an upstream outage.
+var transientMessage = regexp.MustCompile(`(?i)^(?:host model )?(?:(?:http|status|http status)\s+)?` +
+	`(?:429|502|503|504|529|(?:5\d\d[: ]+|429[: ]+)?(?:too many requests|rate[ _-]?limit(?:ed|[ _-]exceeded|_error)?|` +
+	`(?:server |model )?overload(?:ed)?(?:_error)?|bad gateway|(?:service|upstream|temporarily)[ _-]unavailable|` +
+	`(?:gateway|upstream)[ _-]time(?:d )?out|stream stalled|connection reset by peer|connection refused))\.?$`)
+
+func technicalFailure(status int, body []byte, err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if chunk, ok := errors.AsType[*streamChunkError](err); ok && chunk.hasPayload {
+		return false
+	}
+	if stream, ok := errors.AsType[*hostStreamStatusError](err); ok {
+		if stream.incomplete {
+			return false
+		}
+		status, body = stream.status, stream.body
+	}
+	if status != 0 && status != 429 && (status < 500 || status >= 600) {
+		return false
+	}
+	message := strings.TrimSpace(string(body))
+	if status == 0 {
+		message = strings.TrimSpace(err.Error())
+		for _, prefix := range []string{"host_callback_error: ", "executor_error: ", "host_error: ", "host_call_failed: "} {
+			message = strings.TrimPrefix(message, prefix)
+		}
+	}
+	if message == "" {
+		return status == 429 || status == 502 || status == 503 || status == 504 || status == 529
+	}
+	if strings.HasPrefix(message, "{") && gjson.Valid(message) {
+		root := gjson.Parse(message)
+		if root.Get("choices").Exists() || root.Get("output").Exists() || stopSignal.MatchString(message) {
+			return false
+		}
+		// CLIProxyAPI can send server_error for a 503. It needs an explicit
+		// transient message, and conflicting codes or messages must stop us.
+		transient := false
+		for _, path := range []string{
+			"error.message", "message", "error.code", "error.type", "code", "type",
+			"status", "status_code", "statusCode", "error.status", "error.status_code", "error.statusCode",
+		} {
+			value := root.Get(path).String()
+			if value == "" || value == "server_error" || value == "error" {
+				continue
+			}
+			// A timeout code alone doesn't distinguish the upstream from the caller.
+			if value == "timeout" && (path == "error.code" || path == "code") {
+				msg := root.Get(strings.TrimSuffix(path, "code") + "message").Str
+				if strings.EqualFold(msg, "gateway timeout") || strings.EqualFold(msg, "upstream timeout") {
+					continue
+				}
+			}
+			if !transientMessage.MatchString(value) {
+				return false
+			}
+			transient = true
+		}
+		if field := root.Get("error"); field.Type == gjson.String {
+			return transientMessage.MatchString(field.Str)
+		}
+		return transient
+	}
+	return transientMessage.MatchString(message)
+}
+
+// Also veto signals outside the standard fields, e.g. provider filter metadata.
+var stopSignal = regexp.MustCompile(`(?i)refus|policy|filter|safety|safeguard|blocked|moderation|sensitive|invalid|auth|forbidden|permission|cancel|deadline|quota|billing|\btool_call|function_call`)
+
+// Only these exact JSON null fields are placeholders. Check other keys and
+// string values separately so a placeholder cannot hide a real stop signal.
+func hasStopSignal(root gjson.Result, depth int) bool {
+	if depth > 32 {
+		return true
+	}
+	stop := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		if value.Type == gjson.Null && (key.Str == "refusal" || key.Str == "safety_identifier") {
+			return true
+		}
+		stop = stopSignal.MatchString(key.Str) ||
+			value.Type == gjson.String && stopSignal.MatchString(value.Str) ||
+			value.Type == gjson.JSON && hasStopSignal(value, depth+1)
+		return !stop
+	})
+	return stop
+}
+
+func emptyTechnicalAnswer(format string, body []byte) bool {
+	if format == "" {
+		return false
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return true
+	}
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	if root.Get("error").Type != gjson.Null || root.Get("output_text").String() != "" || hasStopSignal(root, 0) {
+		return false
+	}
+	if format == formatResponses {
+		return emptyResponsesOutput(root)
+	}
+	choices := root.Get("choices")
+	if !choices.IsArray() {
+		return false
+	}
+	for _, choice := range choices.Array() {
+		if choice.Get("finish_reason").String() != "stop" || !choice.Get("message.content").Exists() ||
+			!emptyChatMessage(choice.Get("message")) {
+			return false
+		}
+	}
+	return true
+}
+
+func emptyChatMessage(msg gjson.Result) bool {
+	content := msg.Get("content")
+	return msg.IsObject() && !msg.Get("audio").Exists() && !msg.Get("text").Exists() && (content.Type == gjson.Null ||
+		content.Type == gjson.String && strings.TrimSpace(content.String()) == "")
+}
+
+func emptyResponsesOutput(root gjson.Result) bool {
+	output := root.Get("output")
+	if !output.IsArray() || root.Get("status").String() != "completed" || root.Get("incomplete_details").Type != gjson.Null ||
+		root.Get("error").Type != gjson.Null || root.Get("output_text").String() != "" {
+		return false
+	}
+	for _, item := range output.Array() {
+		if item.Get("type").String() == "reasoning" {
+			continue
+		}
+		if item.Get("type").String() != "message" || !item.Get("content").IsArray() {
+			return false
+		}
+		for _, part := range item.Get("content").Array() {
+			text := part.Get("text")
+			if part.Get("type").String() != "output_text" || text.Type != gjson.String || strings.TrimSpace(text.String()) != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Only buffer known prelude events. Unknown or fragmented data commits the
+// stream, so a later timeout cannot replay an answer or a tool invocation.
+func emptyTechnicalChunk(format string, payload []byte) bool {
+	if format == "" {
+		return false
+	}
+	for line := range bytes.Lines(payload) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] == ':' {
+			if stopSignal.Match(line) {
+				return false
+			}
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("event:")) {
+			switch string(bytes.TrimSpace(line[6:])) {
+			case "response.created", "response.in_progress", "response.reasoning_summary_text.delta", "response.completed":
+			default:
+				return false
+			}
+			continue
+		}
+		for bytes.HasPrefix(line, []byte("data:")) {
+			line = bytes.TrimSpace(line[5:])
+		}
+		if bytes.Equal(line, []byte("[DONE]")) {
+			continue
+		}
+		if !gjson.ValidBytes(line) {
+			return false
+		}
+		event := gjson.ParseBytes(line)
+		if event.Get("error").Type != gjson.Null || hasStopSignal(event, 0) {
+			return false
+		}
+		if format == formatResponses {
+			switch event.Get("type").String() {
+			case "response.created", "response.in_progress", "response.reasoning_summary_text.delta":
+				response := event.Get("response")
+				if event.Get("type").Str != "response.reasoning_summary_text.delta" && !response.IsObject() {
+					return false
+				}
+				if output := response.Get("output"); output.Exists() && (!output.IsArray() || output.Get("0").Exists()) {
+					return false
+				}
+				if response.Get("output_text").String() != "" || response.Get("error").Type != gjson.Null {
+					return false
+				}
+			case "response.completed":
+				if !emptyResponsesOutput(event.Get("response")) {
+					return false
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		choices := event.Get("choices")
+		if !choices.IsArray() {
+			return false
+		}
+		for _, choice := range choices.Array() {
+			delta := choice.Get("delta")
+			finish := choice.Get("finish_reason").String()
+			if !emptyChatMessage(delta) || delta.Get("content").String() != "" || finish != "" && finish != "stop" {
+				return false
+			}
+		}
+	}
+	return true
+}

@@ -48,6 +48,7 @@ The plugin accepts these fields under `plugins.configs.auto-router`:
 - `snippet_chars`: maximum characters of the latest human message sent to Jev. Default and cap: `4000`.
 - `jev_timeout_ms`: Jev request timeout. Default: `2000`.
 - `refusal_fallback`: optional list of refusal-guarded aliases. Absent or empty means the feature is off. Each entry needs `alias`, `primary` and `fallback`; `fallback` is one model name or an ordered list of model names. An entry missing any of the three, or whose `fallback` holds no non-empty name, is ignored. Optional `prose_refusal: true` also switches on a Jev-confirmed plain-text refusal, for non-streaming requests only.
+- `technical_failover`: optional [technical failover aliases](#technical-failover-aliases). Omit the list or set it to `[]` to disable them.
 - `prices`: optional dashboard prices in US$ per 1M tokens, keyed by model ID. See [Auto Router dashboard](#auto-router-dashboard).
 - `stats_dir`: directory for the dashboard's daily stats files. Default: `plugins/auto-router/stats`, relative to the proxy's working directory.
 
@@ -60,6 +61,25 @@ A successful retry stores the effective session model. The decision log and `X-A
 Every retry after a transport failure carries a notice appended to the request body as a trailing user turn, in the request's own format: a `user` message for `chat-completions`, an `input_text` message item for `responses`. It names the model that did not complete, the model now running, and `failover`. A first attempt carries a notice only when the router moved the session to a different model, and that wording says the session moved rather than claiming the previous model failed. Existing turns, tool-call pairs, unknown fields, and numeric precision are preserved; the original body is never mutated, so the routing and Jev paths never see a notice.
 
 `X-Auto-Router-Tier` accompanies `X-Auto-Router` on both the buffered and streaming paths and names the tier the router selected.
+
+## Technical failover aliases
+
+In plugin 0.5.0, add this list under the existing `plugins.configs.auto-router` settings to register `performance` in `/v1/models`:
+
+```yaml
+technical_failover:
+  - alias: performance
+    primary: gpt-6.3-astra
+    fallback: [claude-opus-5-5, asteras/canopus, orcarouter/auto-cyber]
+```
+
+Use a unique alias and direct model IDs. The plugin skips incomplete entries, conflicts with guarded aliases and chains that target this plugin's aliases. It trims model names and drops duplicates. Each request starts at the primary, even after tool failures. It skips Jev and neither reads nor updates sticky routing decisions.
+
+For Chat Completions and Responses, the plugin tries each model at most once. It advances on an explicit rate limit (429), temporary unavailability, overload, upstream timeout or an empty answer. Host callbacks can lose the HTTP status. A bare 500 or an unrecognized error stops the chain, as do invalid requests, authentication failures and cancellations. A refusal, policy signal or content filter stops retries even on an error. The plugin returns prose and tool calls unchanged.
+
+Streaming holds known prelude events until the first output or the 1 MiB buffer limit. Visible text, tool calls and unrecognized chunks commit the stream to that model. The plugin cannot retry after that point. The last attempt returns its result or error. `X-Auto-Router` names the effective model and lists earlier attempts in order, for example `claude-opus-5-5;technical-failover;failed_from=["gpt-6.3-astra"]`.
+
+Each retry sends the original request, including history and tool results, to another model. Check that every provider may receive that data and supports the required tools and context length. Retries can add latency and cost. This alias does not log request or response bodies.
 
 ## Refusal fallback aliases
 
