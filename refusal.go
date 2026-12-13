@@ -32,6 +32,7 @@ type refusalFallbackAlias struct {
 	Primary      string         `yaml:"primary"`
 	Fallback     fallbackModels `yaml:"fallback"`
 	ProseRefusal bool           `yaml:"prose_refusal"`
+	technical    bool           // Set only for technical_failover entries, never from YAML.
 }
 
 // fallbackModels is the ordered fallback chain. YAML accepts a single string
@@ -167,9 +168,13 @@ func normalizeRefusalFallback(entries []refusalFallbackAlias) []refusalFallbackA
 	return kept
 }
 
-// refusalAlias returns the configured alias named by model.
-func refusalAlias(cfg pluginConfig, model string) (refusalFallbackAlias, bool) {
+func directAlias(cfg pluginConfig, model string) (refusalFallbackAlias, bool) {
 	for _, entry := range cfg.RefusalFallback {
+		if entry.Alias == model {
+			return entry, true
+		}
+	}
+	for _, entry := range cfg.TechnicalFailover {
 		if entry.Alias == model {
 			return entry, true
 		}
@@ -243,7 +248,7 @@ func executeRefusal(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byte,
 	var response pluginapi.HostModelExecutionResponse
 	for i, model := range chain {
 		var err error
-		response, err = executeRefusalModel(req, model)
+		response, err = executeAliasModel(req, model)
 		reason := ""
 		if i < len(chain)-1 {
 			if err != nil {
@@ -265,6 +270,10 @@ func executeRefusal(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byte,
 		logRefusalFallback(req, alias, model, chain[i+1], reason, false)
 		failed = append(failed, model)
 	}
+	return aliasResponse(req, response, refusalRouterHeader(chain[len(failed)], failed, escalated))
+}
+
+func aliasResponse(req rpcExecutorRequest, response pluginapi.HostModelExecutionResponse, header string) ([]byte, error) {
 	headers := cloneHeaders(response.Headers)
 	if headers == nil {
 		headers = make(http.Header)
@@ -272,7 +281,7 @@ func executeRefusal(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byte,
 	if headers.Get("Content-Type") == "" {
 		headers.Set("Content-Type", contentTypeFor(req.SourceFormat, false))
 	}
-	headers.Set("X-Auto-Router", refusalRouterHeader(chain[len(failed)], failed, escalated))
+	headers.Set("X-Auto-Router", header)
 	return okEnvelope(pluginapi.ExecutorResponse{Payload: response.Body, Headers: headers})
 }
 
@@ -339,7 +348,7 @@ func visibleAnswerText(format string, body []byte) (text string, acted bool) {
 	return strings.Join(parts, "\n"), false
 }
 
-func executeRefusalModel(req rpcExecutorRequest, model string) (pluginapi.HostModelExecutionResponse, error) {
+func executeAliasModel(req rpcExecutorRequest, model string) (pluginapi.HostModelExecutionResponse, error) {
 	responseRaw, err := hostCall(pluginabi.MethodHostModelExecute, hostModelExecutionRequest{
 		HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
 			EntryProtocol: req.SourceFormat,
@@ -378,9 +387,8 @@ type refusalGuardedStream struct {
 	escalated bool
 }
 
-// executeRefusalStream serves a streaming alias request. The buffering phase
-// runs synchronously so the response headers name the model that answers.
-func executeRefusalStream(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byte, error) {
+// Buffer synchronously so the response headers name the model that answers.
+func executeAliasStream(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byte, error) {
 	pluginStreamID := strings.TrimSpace(req.StreamID)
 	if pluginStreamID == "" {
 		return errorEnvelope("executor_error", "stream_id is required for executor.execute_stream"), nil
@@ -388,7 +396,13 @@ func executeRefusalStream(req rpcExecutorRequest, alias refusalFallbackAlias) ([
 	if !beginPluginStream() {
 		return errorEnvelope("executor_error", "plugin is shutting down"), nil
 	}
-	start, err := startRefusalGuardedStream(req, alias)
+	var start refusalGuardedStream
+	var err error
+	if alias.technical {
+		start, err = startTechnicalStream(req, alias)
+	} else {
+		start, err = startRefusalGuardedStream(req, alias)
+	}
 	if err != nil {
 		closePluginStream(pluginStreamID, err.Error())
 		endPluginStream()
@@ -402,9 +416,15 @@ func executeRefusalStream(req rpcExecutorRequest, alias refusalFallbackAlias) ([
 		}
 		closePluginStream(pluginStreamID, "")
 	}(start)
+	var header string
+	if alias.technical {
+		header = technicalHeader(start.model, start.failed)
+	} else {
+		header = refusalRouterHeader(start.model, start.failed, start.escalated)
+	}
 	headers := http.Header{
 		"Content-Type":  []string{contentTypeFor(req.SourceFormat, true)},
-		"X-Auto-Router": []string{refusalRouterHeader(start.model, start.failed, start.escalated)},
+		"X-Auto-Router": []string{header},
 	}
 	return okEnvelope(map[string]any{"headers": headers})
 }
@@ -416,7 +436,7 @@ func startRefusalGuardedStream(req rpcExecutorRequest, alias refusalFallbackAlia
 	chain, escalated := refusalChain(req, alias, true)
 	var failed []string
 	for i, model := range chain[:len(chain)-1] {
-		start, reason, err := guardRefusalStream(req, model, i > 0)
+		start, reason, err := guardAliasStream(req, model, i > 0, false)
 		if reason == "" {
 			if err != nil {
 				return refusalGuardedStream{}, err
@@ -435,16 +455,25 @@ func startRefusalGuardedStream(req rpcExecutorRequest, alias refusalFallbackAlia
 	return refusalGuardedStream{ready: ready, model: last, failed: failed, escalated: escalated}, nil
 }
 
-// guardRefusalStream opens model's stream and buffers its chunks until the
+// guardAliasStream opens model's stream and buffers its chunks until the
 // first visible answer output (flush and stream through). A non-empty reason
 // hands the request to the next model: a refusal or an end of stream with
 // nothing visible yet, or an error errorSwitchReason accepts. Reasoning deltas
 // are buffered, not output: a model with reasoning enabled streams thinking
 // before it refuses, and that thinking is dropped on a switch.
-func guardRefusalStream(req rpcExecutorRequest, model string, fromFallback bool) (refusalGuardedStream, string, error) {
+func guardAliasStream(req rpcExecutorRequest, model string, fromFallback, technical bool) (refusalGuardedStream, string, error) {
+	onError := func(err error) string {
+		if technical {
+			if technicalFailure(0, nil, err) {
+				return technicalReason
+			}
+			return ""
+		}
+		return errorSwitchReason(err, fromFallback)
+	}
 	ready, err := openHostStream(context.Background(), req, model, req.OriginalRequest)
 	if err != nil {
-		return refusalGuardedStream{}, errorSwitchReason(err, fromFallback), err
+		return refusalGuardedStream{}, onError(err), err
 	}
 	format := requestFormat(req.SourceFormat)
 	payload, done := ready.firstPayload, ready.done
@@ -455,10 +484,13 @@ func guardRefusalStream(req rpcExecutorRequest, model string, fromFallback bool)
 		if len(payload) > 0 {
 			buffered = append(buffered, payload)
 			bufferedBytes += len(payload)
-			if streamChunkHasVisibleOutput(format, payload) {
+			if technical {
+				if !emptyTechnicalChunk(format, payload) {
+					break
+				}
+			} else if streamChunkHasVisibleOutput(format, payload) {
 				break
-			}
-			if streamChunkRefused(format, payload) {
+			} else if streamChunkRefused(format, payload) {
 				closeRegisteredPluginHostStream(ready.streamID)
 				return refusalGuardedStream{}, refusalFallbackReason, nil
 			}
@@ -476,7 +508,7 @@ func guardRefusalStream(req rpcExecutorRequest, model string, fromFallback bool)
 		payload, done, err = readHostStreamChunk(ready.streamID)
 		if err != nil {
 			closeRegisteredPluginHostStream(ready.streamID)
-			return refusalGuardedStream{}, errorSwitchReason(err, fromFallback), err
+			return refusalGuardedStream{}, onError(err), err
 		}
 	}
 	ready.done = done

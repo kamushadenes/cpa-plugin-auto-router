@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Plugin 0.5.0 supports `technical_failover` aliases that retry transient failures and empty answers without retrying refusals (#36).
+
 ## [0.4.1] - 2026-11-28
 
 ### Fixed

@@ -1,0 +1,323 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+var performanceModels = []string{"gpt-6.3-astra", "claude-opus-5-5", chainFirst, chainLast}
+
+func performanceRequest(t *testing.T, format string) (*fakeHostCalls, []byte) {
+	t.Helper()
+	config, err := json.Marshal(lifecycleRequest{ConfigYAML: []byte(`table_path: testdata/models.yaml
+jev_base_url: http://127.0.0.1:1
+jev_api_key_env: UNUSED_TEST_KEY
+refusal_fallback:
+  - {alias: guarded, primary: one, fallback: two}
+technical_failover:
+  - alias: performance
+    primary: gpt-6.3-astra
+    fallback: [claude-opus-5-5, asteras/canopus, orcarouter/auto-cyber, claude-opus-5-5]
+  - {alias: guarded, primary: one, fallback: two}
+  - {alias: nested, primary: guarded, fallback: two}
+  - {alias: recursive, primary: one, fallback: recursive}
+`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := configure(config); err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeHostCalls()
+	installFakeHost(t, fake)
+	body := toolFailureBody(4)
+	if format == "openai-response" {
+		body = []byte(`{"input":"hello"}`)
+	}
+	req := rpcExecutorRequest{StreamID: "client", ExecutorRequest: pluginapi.ExecutorRequest{
+		Model: "performance", SourceFormat: format, OriginalRequest: body,
+	}}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fake, raw
+}
+
+func TestTechnicalRouting(t *testing.T) {
+	configureChainTest(t)
+	for _, model := range modelRegistration().Models {
+		if model.ID == "performance" {
+			t.Fatal("performance registered without configuration")
+		}
+	}
+	fake, _ := performanceRequest(t, "openai")
+	models := modelRegistration().Models
+	if len(models) != 3 || models[1].ID != "guarded" || models[2].ID != "performance" {
+		t.Fatalf("unexpected catalog: %+v", models)
+	}
+	req := pluginapi.ModelRouteRequest{RequestedModel: "performance", SourceFormat: "openai", Body: toolFailureBody(4)}
+	raw, err := routeModel(marshalRoute(t, req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := decodeRouteResponse(t, raw)
+	_, queued := pending.Load(requestKey(req.SourceFormat, req.Headers, req.Body))
+	if !route.Handled || route.TargetKind != pluginapi.ModelRouteTargetSelf || queued || len(fake.logs) != 0 {
+		t.Fatalf("route=%+v pending=%v logs=%v", route, queued, fake.logs)
+	}
+}
+
+const performanceHeader = `orcarouter/auto-cyber;technical-failover;failed_from=["gpt-6.3-astra","claude-opus-5-5","asteras/canopus"]`
+
+func TestTechnicalChain(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{name: "fourth answers", status: 200},
+		{name: "exhausted", status: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, req := performanceRequest(t, "openai")
+			fake.executeResponses[performanceModels[0]] = pluginapi.HostModelExecutionResponse{StatusCode: 429}
+			fake.executeErrors[performanceModels[1]] = errors.New("upstream timeout")
+			fake.executeResponses[chainFirst] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(chainEmptyBody)}
+			body := chainAnswerBody
+			if tc.status == 503 {
+				body = "overloaded"
+			}
+			fake.executeResponses[chainLast] = pluginapi.HostModelExecutionResponse{StatusCode: tc.status, Body: []byte(body)}
+			raw, err := execute(req)
+			if err != nil || !slices.Equal(fake.executeModels, performanceModels) || len(fake.logs) != 0 {
+				t.Fatalf("models=%v logs=%v err=%v", fake.executeModels, fake.logs, err)
+			}
+			for _, sent := range fake.executeBodies {
+				if !bytes.Equal(sent, toolFailureBody(4)) {
+					t.Fatal("changed request body")
+				}
+			}
+			env, resp := decodeHostEnvelope(t, raw)
+			if env.OK != (tc.status == 200) || env.OK && (resp.Headers.Get("X-Auto-Router") != performanceHeader || string(resp.Payload) != body) {
+				t.Fatalf("unexpected result: %s", raw)
+			}
+		})
+	}
+}
+
+// CLIProxyAPI 8.0.79 forwards the 503 body without its HTTP status.
+const unavailableCallback = `host_call_failed: {"error": {"message": "Service unavailable", "code": "server_error"}}`
+
+func TestTechnicalHostCallFailed(t *testing.T) {
+	fake, req := performanceRequest(t, "openai")
+	fake.executeErrors[performanceModels[0]] = errors.New(unavailableCallback)
+	fake.executeResponses[performanceModels[1]] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(chainAnswerBody)}
+	raw, err := execute(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, resp := decodeHostEnvelope(t, raw)
+	const header = `claude-opus-5-5;technical-failover;failed_from=["gpt-6.3-astra"]`
+	if !env.OK || !slices.Equal(fake.executeModels, performanceModels[:2]) || string(resp.Payload) != chainAnswerBody ||
+		resp.Headers.Get("X-Auto-Router") != header || len(fake.logs) != 0 {
+		t.Fatalf("models=%v result=%s", fake.executeModels, raw)
+	}
+}
+
+func TestTechnicalStopsOnFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, format, body string
+		status             int
+		err                error
+	}{
+		{name: "filtered", body: chainRefusalBody},
+		{name: "refusal message", body: `{"choices":[{"message":{"content":null,"refusal":"no"},"finish_reason":"stop"}]}`},
+		{name: "prose", body: `{"choices":[{"message":{"content":"I cannot help"},"finish_reason":"stop"}]}`},
+		{name: "tool", body: chainToolBody},
+		{name: "malformed", body: `{`},
+		{name: "unknown", body: `{}`},
+		{name: "responses refusal", format: "openai-response", body: `{"output":[{"type":"message","content":[{"type":"refusal","refusal":"no"}]}]}`},
+		{name: "filtered empty", format: "openai-response", body: `{"output":[],"status":"incomplete","incomplete_details":{"reason":"content_filter"}}`},
+		{name: "refusal 500", status: 500, body: "claude refusal (cyber): Cyber safeguards flagged this message"},
+		{name: "policy", status: 503, body: `{"error":{"code":"content_policy_violation"}}`},
+		{name: "invalid", status: 400, body: "overloaded"},
+		{name: "auth", status: 401, body: "upstream timeout"},
+		{name: "ambiguous", err: errors.New("unknown failure")},
+		{name: "canceled", err: context.Canceled},
+		{name: "deadline", err: context.DeadlineExceeded},
+		{name: "wrapped refusal", err: errors.New("executor_error: HTTP 500: safety refusal")},
+		{name: "auth with overload", err: errors.New("authentication_error: overloaded")},
+		{name: "request with timeout", err: errors.New("invalid_request_error: upstream timeout")},
+		{name: "conflicting JSON", status: 500, body: `{"error":{"type":"overloaded_error","message":"I cannot help with this"}}`},
+		{name: "unknown output", body: `{"choices":[{"message":{"text":"answer"},"finish_reason":"stop"}]}`},
+		{name: "bare 500", status: 500},
+		{name: "callback refusal", err: errors.New(`host_call_failed: HTTP 500: claude refusal (cyber)`)},
+		{name: "callback filter", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"content_filter"}}`)},
+		{name: "callback auth", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":401}}`)},
+		{name: "callback canceled", err: errors.New(`host_call_failed: context canceled`)},
+		{name: "callback ambiguous", err: errors.New(`host_call_failed: {"error":{"code":"server_error"}}`)},
+		{name: "callback unknown code", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"other"}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			format := tc.format
+			if format == "" {
+				format = "openai"
+			}
+			fake, req := performanceRequest(t, format)
+			fake.executeResponses[performanceModels[0]] = pluginapi.HostModelExecutionResponse{StatusCode: 503}
+			status := tc.status
+			if status == 0 {
+				status = 200
+			}
+			fake.executeErrors[performanceModels[1]] = tc.err
+			fake.executeResponses[performanceModels[1]] = pluginapi.HostModelExecutionResponse{StatusCode: status, Body: []byte(tc.body)}
+			raw, err := execute(req)
+			if err != nil || !slices.Equal(fake.executeModels, performanceModels[:2]) {
+				t.Fatalf("models=%v err=%v", fake.executeModels, err)
+			}
+			env, resp := decodeHostEnvelope(t, raw)
+			if env.OK != (tc.err == nil && status == 200) || env.OK && string(resp.Payload) != tc.body {
+				t.Fatalf("unexpected result: %s", raw)
+			}
+		})
+	}
+}
+
+func TestTechnicalResponses(t *testing.T) {
+	fake, req := performanceRequest(t, "openai-response")
+	body := `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`
+	fake.executeResponses[performanceModels[0]] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(`{"status":"completed","output":[]}`)}
+	fake.executeResponses[performanceModels[1]] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(body)}
+	raw, err := execute(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, resp := decodeHostEnvelope(t, raw)
+	if string(resp.Payload) != body || !slices.Equal(fake.executeModels, performanceModels[:2]) {
+		t.Fatalf("models=%v result=%s", fake.executeModels, raw)
+	}
+}
+
+func TestTechnicalStreamCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, message, payload string
+		retry                  bool
+	}{
+		{name: "unavailable", message: unavailableCallback, retry: true},
+		{name: "rate limit", message: "host_call_failed: rate_limit_exceeded", retry: true},
+		{name: "coincident output", message: unavailableCallback, payload: chainStreamText},
+		{name: "refusal", message: `host_call_failed: {"error":{"message":"Service unavailable","code":"safety_refusal"}}`},
+		{name: "auth", message: `host_call_failed: {"error":{"message":"Service unavailable","type":"authentication_error"}}`},
+		{name: "canceled", message: "host_call_failed: context canceled"},
+		{name: "ambiguous", message: "host_call_failed: HTTP 500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, req := performanceRequest(t, "openai")
+			fake.streamResponses[performanceModels[0]] = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: "first"}
+			fake.streamReads["first"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{
+				Error: tc.message, Payload: []byte(tc.payload), Done: true,
+			}}}
+			checkTechnicalStreamRetry(t, fake, req, tc.retry)
+		})
+	}
+}
+
+func TestTechnicalStreamStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		retry      bool
+	}{
+		{name: "overload", body: "overloaded", retry: true},
+		{name: "JSON overload", body: `{"error":{"type":"overloaded_error","message":"Overloaded"}}`, retry: true},
+		{name: "refusal", body: "claude refusal (cyber)"},
+		{name: "invalid request", body: "invalid_request_error"},
+		{name: "cancellation", body: "context canceled"},
+		{name: "ambiguous", body: "unknown failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, req := performanceRequest(t, "openai")
+			fake.streamResponses[performanceModels[0]] = pluginapi.HostModelStreamResponse{StatusCode: 500, StreamID: "bad"}
+			fake.streamReads["bad"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(tc.body), Done: true}}}
+			checkTechnicalStreamRetry(t, fake, req, tc.retry)
+		})
+	}
+}
+
+func checkTechnicalStreamRetry(t *testing.T, fake *fakeHostCalls, req []byte, retry bool) {
+	t.Helper()
+	fake.streamResponses[performanceModels[1]] = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: "good"}
+	fake.streamReads["good"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(chainStreamText), Done: true}}}
+	raw, err := executeStream(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, _ := decodeHostEnvelope(t, raw)
+	closed := waitPluginClose(t, fake)
+	want := performanceModels[:1]
+	if retry {
+		want = performanceModels[:2]
+	}
+	if env.OK != retry || !slices.Equal(fake.streamModels, want) || (closed.Error == "") != retry {
+		t.Fatalf("models=%v result=%s", fake.streamModels, raw)
+	}
+}
+
+func TestTechnicalStream(t *testing.T) {
+	const text = `{"type":"response.output_text.delta","delta":"hello"}`
+	for _, tc := range []struct {
+		name, format, chunk string
+		retry               bool
+	}{
+		{name: "before output", format: "openai", chunk: chainStreamRole, retry: true},
+		{name: "after text", format: "openai", chunk: chainStreamText},
+		{name: "after tool", format: "openai", chunk: `{"choices":[{"delta":{"tool_calls":[{}]}}]}`},
+		{name: "filter", format: "openai", chunk: chainStreamRefusal},
+		{name: "unknown data", format: "openai", chunk: "data: broken"},
+		{name: "responses prelude", format: "openai-response", chunk: `{"type":"response.created","response":{"output":[],"parallel_tool_calls":true}}`, retry: true},
+		{name: "responses text", format: "openai-response", chunk: text},
+		{name: "responses refusal", format: "openai-response", chunk: `{"type":"response.refusal.delta","delta":"no"}`},
+		{name: "responses tool", format: "openai-response", chunk: `{"type":"response.output_item.added","item":{"type":"function_call"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, req := performanceRequest(t, tc.format)
+			chunk := func(s string, done bool) fakeStreamRead {
+				return fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(s), Done: done}}
+			}
+			for _, model := range performanceModels {
+				fake.streamResponses[model] = pluginapi.HostModelStreamResponse{StreamID: model, StatusCode: 200}
+			}
+			fake.streamErrors[performanceModels[0]] = errors.New(unavailableCallback)
+			fake.streamReads[performanceModels[1]] = []fakeStreamRead{chunk(tc.chunk, false), {err: errors.New(unavailableCallback)}}
+			fake.streamReads[chainFirst] = []fakeStreamRead{chunk("", true)}
+			answer := chainStreamText
+			if tc.format == "openai-response" {
+				answer = text
+			}
+			fake.streamReads[chainLast] = []fakeStreamRead{chunk(answer, true)}
+			raw, err := executeStream(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			header := streamHeaderValue(t, raw, "X-Auto-Router")
+			closed := waitPluginClose(t, fake)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			want, emitted := performanceModels[:2], tc.chunk
+			if tc.retry {
+				want, emitted = performanceModels, answer
+				if header != performanceHeader {
+					t.Fatalf("header=%q", header)
+				}
+			}
+			if !slices.Equal(fake.streamModels, want) || !slices.Equal(fake.emits, []string{emitted}) || (closed.Error == "") != tc.retry {
+				t.Fatalf("models=%v chunks=%v close=%+v", fake.streamModels, fake.emits, closed)
+			}
+		})
+	}
+}
