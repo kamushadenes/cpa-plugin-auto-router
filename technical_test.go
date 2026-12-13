@@ -118,6 +118,8 @@ const gatewayTimeoutCallback = `host_call_failed: {"error": {"message": "Gateway
 func TestTechnicalHostCallFailed(t *testing.T) {
 	for _, tc := range []struct{ name, callback string }{
 		{"503 unavailable", unavailableCallback},
+		{"429 status code", `host_call_failed: {"status_code":429}`},
+		{"503 nested status code", `host_call_failed: {"error":{"statusCode":503}}`},
 		{"504 gateway timeout", gatewayTimeoutCallback},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -171,11 +173,17 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "callback canceled", err: errors.New(`host_call_failed: context canceled`)},
 		{name: "callback ambiguous", err: errors.New(`host_call_failed: {"error":{"code":"server_error"}}`)},
 		{name: "timeout code only", err: errors.New(`host_call_failed: {"error":{"code":"timeout"}}`)},
+		{name: "bare request timeout", err: errors.New(`host_call_failed: Request timeout`)},
+		{name: "JSON request timeout", err: errors.New(`host_call_failed: {"error":{"message":"Request timeout"}}`)},
 		{name: "ambiguous timeout", err: errors.New(`host_call_failed: {"error":{"message":"Request timeout","code":"timeout"}}`)},
 		{name: "unrelated transient", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"timeout"}}`)},
 		{name: "gateway canceled", err: errors.New(`host_call_failed: {"error":{"message":"Gateway timeout","code":"timeout","type":"canceled"}}`)},
 		{name: "gateway policy", err: errors.New(`host_call_failed: {"error":{"message":"Gateway timeout","code":"timeout","type":"policy"}}`)},
 		{name: "gateway auth", err: errors.New(`host_call_failed: {"error":{"message":"Gateway timeout","code":"timeout","status":401}}`)},
+		{name: "nested status_code", err: errors.New(`host_call_failed: {"error":{"message":"Gateway timeout","code":"timeout","status_code":401}}`)},
+		{name: "nested statusCode", err: errors.New(`host_call_failed: {"status":503,"error":{"message":"Service unavailable","statusCode":"403"}}`)},
+		{name: "top status_code", err: errors.New(`host_call_failed: {"status_code":400,"error":{"message":"Upstream timeout","status":504}}`)},
+		{name: "top statusCode", err: errors.New(`host_call_failed: {"statusCode":403,"error":"overloaded"}`)},
 		{name: "callback unknown code", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"other"}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -198,6 +206,30 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 			env, resp := decodeHostEnvelope(t, raw)
 			if env.OK != (tc.err == nil && status == 200) || env.OK && string(resp.Payload) != tc.body {
 				t.Fatalf("unexpected result: %s", raw)
+			}
+		})
+	}
+}
+
+func TestTechnicalChatNullMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		retry         bool
+	}{
+		{"empty", `{"content":null,"refusal":null}`, true},
+		{"blank", `{"content":" ","refusal": null}`, true},
+		{"text", `{"content":"hello","refusal":null}`, false},
+		{"refusal", `{"content":null,"refusal":"no"}`, false},
+		{"filter", `{"content":null,"refusal":null,"metadata":{"filtered":true}}`, false},
+		{"policy", `{"content":null,"refusal":null,"reason":"policy"}`, false},
+		{"tool", `{"content":null,"refusal":null,"tool_calls":[{}]}`, false},
+		{"missing content", `{"refusal":null}`, false},
+		{"malformed", `{"content":null,"refusal":null,}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"safety_identifier":null,"choices":[{"finish_reason":"stop","message":` + tc.message + `}]}`
+			if got := emptyTechnicalAnswer(formatChatCompletions, []byte(body)); got != tc.retry {
+				t.Fatalf("emptyTechnicalAnswer = %v, want %v", got, tc.retry)
 			}
 		})
 	}
@@ -227,6 +259,8 @@ func TestTechnicalStreamCallback(t *testing.T) {
 		{name: "gateway timeout", message: gatewayTimeoutCallback, retry: true},
 		{name: "upstream timeout", message: `host_call_failed: {"error":{"message":"Upstream timeout","code":"timeout"}}`, retry: true},
 		{name: "rate limit", message: "host_call_failed: rate_limit_exceeded", retry: true},
+		{name: "request timeout", message: "host_call_failed: Request timeout"},
+		{name: "conflicting status", message: `host_call_failed: {"error":{"message":"Gateway timeout","code":"timeout","status_code":401}}`},
 		{name: "coincident output", message: unavailableCallback, payload: chainStreamText},
 		{name: "refusal", message: `host_call_failed: {"error":{"message":"Service unavailable","code":"safety_refusal"}}`},
 		{name: "auth", message: `host_call_failed: {"error":{"message":"Service unavailable","type":"authentication_error"}}`},
@@ -286,6 +320,7 @@ func checkTechnicalStreamRetry(t *testing.T, fake *fakeHostCalls, req []byte, re
 
 func TestTechnicalStream(t *testing.T) {
 	const text = `{"type":"response.output_text.delta","delta":"hello"}`
+	const prelude = "event: response.created\ndata: " + `{"type":"response.created","response":{"output":[],"safety_identifier": null}}` + "\n\n"
 	for _, tc := range []struct {
 		name, format, chunk string
 		retry               bool
@@ -296,6 +331,14 @@ func TestTechnicalStream(t *testing.T) {
 		{name: "filter", format: "openai", chunk: chainStreamRefusal},
 		{name: "unknown data", format: "openai", chunk: "data: broken"},
 		{name: "responses prelude", format: "openai-response", chunk: `{"type":"response.created","response":{"output":[],"parallel_tool_calls":true}}`, retry: true},
+		{name: "null safety prelude", format: "openai-response", chunk: prelude, retry: true},
+		{name: "null safety then text", format: "openai-response", chunk: prelude + "data: " + text},
+		{name: "null safety with output", format: "openai-response", chunk: `{"type":"response.in_progress","response":{"safety_identifier":null,"output_text":"hello"}}`},
+		{name: "null safety with filter", format: "openai-response", chunk: `{"type":"response.created","response":{"safety_identifier":null,"reason":"content_filter"}}`},
+		{name: "null safety with tool", format: "openai-response", chunk: `{"type":"response.created","response":{"safety_identifier":null,"tool_calls":[{}]}}`},
+		{name: "null safety with refusal", format: "openai-response", chunk: `{"type":"response.created","response":{"safety_identifier":null,"refusal":"no"}}`},
+		{name: "null safety then unknown", format: "openai-response", chunk: prelude + `data: {"type":"unknown"}`},
+		{name: "null safety then fragment", format: "openai-response", chunk: prelude + `data: {`},
 		{name: "responses text", format: "openai-response", chunk: text},
 		{name: "responses refusal", format: "openai-response", chunk: `{"type":"response.refusal.delta","delta":"no"}`},
 		{name: "responses tool", format: "openai-response", chunk: `{"type":"response.output_item.added","item":{"type":"function_call"}}`},

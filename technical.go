@@ -84,7 +84,7 @@ func startTechnicalStream(req rpcExecutorRequest, alias refusalFallbackAlias) (r
 var transientMessage = regexp.MustCompile(`(?i)^(?:host model )?(?:(?:http|status|http status)\s+)?` +
 	`(?:429|502|503|504|529|(?:5\d\d[: ]+|429[: ]+)?(?:too many requests|rate[ _-]?limit(?:ed|[ _-]exceeded|_error)?|` +
 	`(?:server |model )?overload(?:ed)?(?:_error)?|bad gateway|(?:service|upstream|temporarily)[ _-]unavailable|` +
-	`(?:request|gateway|upstream)[ _-]time(?:d )?out|stream stalled|connection reset by peer|connection refused))\.?$`)
+	`(?:gateway|upstream)[ _-]time(?:d )?out|stream stalled|connection reset by peer|connection refused))\.?$`)
 
 func technicalFailure(status int, body []byte, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -120,7 +120,10 @@ func technicalFailure(status int, body []byte, err error) bool {
 		// CLIProxyAPI can send server_error for a 503. It needs an explicit
 		// transient message, and conflicting codes or messages must stop us.
 		transient := false
-		for _, path := range []string{"error.message", "message", "error.code", "error.type", "code", "type", "status", "error.status"} {
+		for _, path := range []string{
+			"error.message", "message", "error.code", "error.type", "code", "type",
+			"status", "status_code", "statusCode", "error.status", "error.status_code", "error.statusCode",
+		} {
 			value := root.Get(path).String()
 			if value == "" || value == "server_error" || value == "error" {
 				continue
@@ -148,6 +151,25 @@ func technicalFailure(status int, body []byte, err error) bool {
 // Also veto signals outside the standard fields, e.g. provider filter metadata.
 var stopSignal = regexp.MustCompile(`(?i)refus|policy|filter|safety|safeguard|blocked|moderation|sensitive|invalid|auth|forbidden|permission|cancel|deadline|quota|billing|\btool_call|function_call`)
 
+// Only these exact JSON null fields are placeholders. Check other keys and
+// string values separately so a placeholder cannot hide a real stop signal.
+func hasStopSignal(root gjson.Result, depth int) bool {
+	if depth > 32 {
+		return true
+	}
+	stop := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		if value.Type == gjson.Null && (key.Str == "refusal" || key.Str == "safety_identifier") {
+			return true
+		}
+		stop = stopSignal.MatchString(key.Str) ||
+			value.Type == gjson.String && stopSignal.MatchString(value.Str) ||
+			value.Type == gjson.JSON && hasStopSignal(value, depth+1)
+		return !stop
+	})
+	return stop
+}
+
 func emptyTechnicalAnswer(format string, body []byte) bool {
 	if format == "" {
 		return false
@@ -155,11 +177,11 @@ func emptyTechnicalAnswer(format string, body []byte) bool {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return true
 	}
-	if !gjson.ValidBytes(body) || stopSignal.Match(body) {
+	if !gjson.ValidBytes(body) {
 		return false
 	}
 	root := gjson.ParseBytes(body)
-	if root.Get("error").Type != gjson.Null || root.Get("output_text").String() != "" {
+	if root.Get("error").Type != gjson.Null || root.Get("output_text").String() != "" || hasStopSignal(root, 0) {
 		return false
 	}
 	if format == formatResponses {
@@ -210,12 +232,18 @@ func emptyResponsesOutput(root gjson.Result) bool {
 // Only buffer known prelude events. Unknown or fragmented data commits the
 // stream, so a later timeout cannot replay an answer or a tool invocation.
 func emptyTechnicalChunk(format string, payload []byte) bool {
-	if format == "" || stopSignal.Match(payload) {
+	if format == "" {
 		return false
 	}
 	for line := range bytes.Lines(payload) {
 		line = bytes.TrimSpace(line)
-		if len(line) == 0 || line[0] == ':' {
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] == ':' {
+			if stopSignal.Match(line) {
+				return false
+			}
 			continue
 		}
 		if bytes.HasPrefix(line, []byte("event:")) {
@@ -236,13 +264,20 @@ func emptyTechnicalChunk(format string, payload []byte) bool {
 			return false
 		}
 		event := gjson.ParseBytes(line)
-		if event.Get("error").Type != gjson.Null {
+		if event.Get("error").Type != gjson.Null || hasStopSignal(event, 0) {
 			return false
 		}
 		if format == formatResponses {
 			switch event.Get("type").String() {
 			case "response.created", "response.in_progress", "response.reasoning_summary_text.delta":
-				if event.Get("response.output.0").Exists() || event.Get("response.error").Type != gjson.Null {
+				response := event.Get("response")
+				if event.Get("type").Str != "response.reasoning_summary_text.delta" && !response.IsObject() {
+					return false
+				}
+				if output := response.Get("output"); output.Exists() && (!output.IsArray() || output.Get("0").Exists()) {
+					return false
+				}
+				if response.Get("output_text").String() != "" || response.Get("error").Type != gjson.Null {
 					return false
 				}
 			case "response.completed":
