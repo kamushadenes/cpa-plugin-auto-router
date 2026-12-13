@@ -111,22 +111,30 @@ func TestTechnicalChain(t *testing.T) {
 	}
 }
 
-// CLIProxyAPI 8.0.79 forwards the 503 body without its HTTP status.
+// CLIProxyAPI 8.0.79 forwards the error body without its HTTP status.
 const unavailableCallback = `host_call_failed: {"error": {"message": "Service unavailable", "code": "server_error"}}`
+const gatewayTimeoutCallback = `host_call_failed: {"error": {"message": "Gateway timeout", "code": "timeout"}}`
 
 func TestTechnicalHostCallFailed(t *testing.T) {
-	fake, req := performanceRequest(t, "openai")
-	fake.executeErrors[performanceModels[0]] = errors.New(unavailableCallback)
-	fake.executeResponses[performanceModels[1]] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(chainAnswerBody)}
-	raw, err := execute(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env, resp := decodeHostEnvelope(t, raw)
-	const header = `claude-opus-5-5;technical-failover;failed_from=["gpt-6.3-astra"]`
-	if !env.OK || !slices.Equal(fake.executeModels, performanceModels[:2]) || string(resp.Payload) != chainAnswerBody ||
-		resp.Headers.Get("X-Auto-Router") != header || len(fake.logs) != 0 {
-		t.Fatalf("models=%v result=%s", fake.executeModels, raw)
+	for _, tc := range []struct{ name, callback string }{
+		{"503 unavailable", unavailableCallback},
+		{"504 gateway timeout", gatewayTimeoutCallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, req := performanceRequest(t, "openai")
+			fake.executeErrors[performanceModels[0]] = errors.New(tc.callback)
+			fake.executeResponses[performanceModels[1]] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(chainAnswerBody)}
+			raw, err := execute(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, resp := decodeHostEnvelope(t, raw)
+			const header = `claude-opus-5-5;technical-failover;failed_from=["gpt-6.3-astra"]`
+			if !env.OK || !slices.Equal(fake.executeModels, performanceModels[:2]) || string(resp.Payload) != chainAnswerBody ||
+				resp.Headers.Get("X-Auto-Router") != header || len(fake.logs) != 0 {
+				t.Fatalf("models=%v result=%s", fake.executeModels, raw)
+			}
+		})
 	}
 }
 
@@ -162,6 +170,12 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "callback auth", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":401}}`)},
 		{name: "callback canceled", err: errors.New(`host_call_failed: context canceled`)},
 		{name: "callback ambiguous", err: errors.New(`host_call_failed: {"error":{"code":"server_error"}}`)},
+		{name: "timeout code only", err: errors.New(`host_call_failed: {"error":{"code":"timeout"}}`)},
+		{name: "ambiguous timeout", err: errors.New(`host_call_failed: {"error":{"message":"Request timeout","code":"timeout"}}`)},
+		{name: "unrelated transient", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"timeout"}}`)},
+		{name: "gateway canceled", err: errors.New(`host_call_failed: {"error":{"message":"Gateway timeout","code":"timeout","type":"canceled"}}`)},
+		{name: "gateway policy", err: errors.New(`host_call_failed: {"error":{"message":"Gateway timeout","code":"timeout","type":"policy"}}`)},
+		{name: "gateway auth", err: errors.New(`host_call_failed: {"error":{"message":"Gateway timeout","code":"timeout","status":401}}`)},
 		{name: "callback unknown code", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"other"}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,6 +224,8 @@ func TestTechnicalStreamCallback(t *testing.T) {
 		retry                  bool
 	}{
 		{name: "unavailable", message: unavailableCallback, retry: true},
+		{name: "gateway timeout", message: gatewayTimeoutCallback, retry: true},
+		{name: "upstream timeout", message: `host_call_failed: {"error":{"message":"Upstream timeout","code":"timeout"}}`, retry: true},
 		{name: "rate limit", message: "host_call_failed: rate_limit_exceeded", retry: true},
 		{name: "coincident output", message: unavailableCallback, payload: chainStreamText},
 		{name: "refusal", message: `host_call_failed: {"error":{"message":"Service unavailable","code":"safety_refusal"}}`},

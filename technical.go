@@ -125,6 +125,13 @@ func technicalFailure(status int, body []byte, err error) bool {
 			if value == "" || value == "server_error" || value == "error" {
 				continue
 			}
+			// A timeout code alone doesn't distinguish the upstream from the caller.
+			if value == "timeout" && (path == "error.code" || path == "code") {
+				msg := root.Get(strings.TrimSuffix(path, "code") + "message").Str
+				if strings.EqualFold(msg, "gateway timeout") || strings.EqualFold(msg, "upstream timeout") {
+					continue
+				}
+			}
 			if !transientMessage.MatchString(value) {
 				return false
 			}
