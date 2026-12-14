@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -121,6 +122,10 @@ func TestTechnicalHostCallFailed(t *testing.T) {
 		{"429 status code", `host_call_failed: {"status_code":429}`},
 		{"503 nested status code", `host_call_failed: {"error":{"statusCode":503}}`},
 		{"504 gateway timeout", gatewayTimeoutCallback},
+		{"server_error retry notice", "host_call_failed: " + retryableServerError},
+		{"server_error null code", "host_call_failed: " + serverErrorHead + `"code":null}}`},
+		{"server_error absent code", "host_call_failed: " + retryableNoCode},
+		{"server_error status", "host_call_failed: " + serverErrorHead + `"code":"server_error"},"status":502}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake, req := performanceRequest(t, "openai")
@@ -185,6 +190,11 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "top status_code", err: errors.New(`host_call_failed: {"status_code":400,"error":{"message":"Upstream timeout","status":504}}`)},
 		{name: "top statusCode", err: errors.New(`host_call_failed: {"statusCode":403,"error":"overloaded"}`)},
 		{name: "callback unknown code", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"other"}}`)},
+		{name: "generic server_error", err: errors.New("host_call_failed: " + genericServerError)},
+		{name: "partial retry notice", err: errors.New("host_call_failed: " + partialServerError)},
+		{name: "retry notice with other code", err: errors.New("host_call_failed: " + serverErrorHead + `"code":"content_filter"}}`)},
+		{name: "retry notice with other type", err: errors.New("host_call_failed: " + conflictingTypeError)},
+		{name: "retry notice conflicting status", err: errors.New("host_call_failed: " + serverErrorHead + `"code":"server_error"},"status":401}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			format := tc.format
@@ -224,6 +234,9 @@ func TestTechnicalChatNullMetadata(t *testing.T) {
 		{"policy", `{"content":null,"refusal":null,"reason":"policy"}`, false},
 		{"tool", `{"content":null,"refusal":null,"tool_calls":[{}]}`, false},
 		{"missing content", `{"refusal":null}`, false},
+		{"reasoning prose", `{"content":null,"refusal":null,"reasoning_content":"check authorization for the service account"}`, true},
+		{"reasoning with refusal", `{"content":null,"reasoning_content":"plan","refusal":"no"}`, false},
+		{"reasoning with filter", `{"content":null,"refusal":null,"reasoning_content":"plan","metadata":{"filtered":true}}`, false},
 		{"malformed", `{"content":null,"refusal":null,}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -315,6 +328,102 @@ func checkTechnicalStreamRetry(t *testing.T, fake *fakeHostCalls, req []byte, re
 	}
 	if env.OK != retry || !slices.Equal(fake.streamModels, want) || (closed.Error == "") != retry {
 		t.Fatalf("models=%v result=%s", fake.streamModels, raw)
+	}
+}
+
+// CLIProxyAPI 8.0.79 hands a Codex failure that arrives inside the stream to the plugin as a read
+// error. It carries the body without the 502 the host maps it to. The request ID is synthetic.
+const retryNotice = "An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID 00000000-0000-4000-8000-000000000000 in your message."
+const serverErrorHead = `{"error":{"message":"` + retryNotice + `","type":"server_error","param":null,`
+const retryableNoCode = `{"error":{"message":"` + retryNotice + `","type":"server_error","param":null}}`
+const retryableServerError = serverErrorHead + `"code":"server_error"},"sequence_number":5}`
+const genericServerError = `{"error":{"message":"Something failed","type":"server_error","param":null,"code":"server_error"}}`
+const partialServerError = `{"error":{"message":"An error occurred while processing your request. You can retry your request.","type":"server_error","param":null,"code":"server_error"}}`
+const conflictingTypeError = `{"error":{"message":"` + retryNotice + `","type":"invalid_request_error","param":null,"code":"server_error"}}`
+
+func chatReasoning(delta string) string {
+	return `{"id":"r1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant",` + delta + `},"finish_reason":null,"native_finish_reason":null}]}`
+}
+
+func TestTechnicalStreamServerError(t *testing.T) {
+	const responsesText = `{"type":"response.output_text.delta","delta":"hello"}`
+	neutral := chatReasoning(`"reasoning_content":"Checking the plan"`)
+	authorization := chatReasoning(`"reasoning_content":"prelude: check authorization for the service account"`)
+	responsesPrelude := "data: " + `{"type":"response.created","response":{"output":[]}}` + "\n\ndata: " +
+		`{"type":"response.reasoning_summary_text.delta","delta":"prelude: check authorization for the service account"}` + "\n\n"
+	for _, tc := range []struct {
+		name, format string
+		reads        []string
+		failure      string
+		retry        bool
+		committed    bool
+	}{
+		{name: "before any chunk", format: "openai", failure: retryableServerError, retry: true},
+		{name: "neutral reasoning", format: "openai", reads: []string{neutral}, failure: retryableServerError, retry: true},
+		{name: "authorization in reasoning", format: "openai", reads: []string{authorization}, failure: retryableServerError, retry: true},
+		{name: "refusal words in reasoning", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"Policy filter: I will not refuse"`)}, failure: retryableServerError, retry: true},
+		{name: "explicit status", format: "openai", reads: []string{neutral}, failure: serverErrorHead + `"code":"server_error"},"status":502}`, retry: true},
+		{name: "responses reasoning", format: "openai-response", reads: []string{responsesPrelude}, failure: retryableServerError, retry: true},
+
+		{name: "generic server_error", format: "openai", reads: []string{neutral}, failure: genericServerError},
+		{name: "partial notice", format: "openai", reads: []string{neutral}, failure: partialServerError},
+		{name: "truncated before code", format: "openai", reads: []string{neutral}, failure: serverErrorHead},
+		{name: "other type", format: "openai", reads: []string{neutral}, failure: conflictingTypeError},
+		{name: "other code", format: "openai", reads: []string{neutral}, failure: serverErrorHead + `"code":"content_filter"}}`},
+		{name: "conflicting status", format: "openai", reads: []string{neutral}, failure: serverErrorHead + `"code":"server_error"},"status":401}`},
+		{name: "retry without code", format: "openai", reads: []string{neutral}, failure: retryableNoCode, retry: true},
+		{name: "retry null code", format: "openai", reads: []string{neutral}, failure: serverErrorHead + `"code":null}}`, retry: true},
+		{name: "retry status", format: "openai", reads: []string{neutral}, failure: serverErrorHead + `"code":"server_error"},"status":502}`, retry: true},
+		{name: "in-band error event", format: "openai", reads: []string{neutral, "data: " + genericServerError + "\n\n"}, committed: true},
+		{name: "reasoning with text", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"check authorization","content":"hello"`)}, failure: retryableServerError, committed: true},
+		{name: "reasoning with tool", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"check authorization","tool_calls":[{}]`)}, failure: retryableServerError, committed: true},
+		{name: "reasoning with refusal", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"check authorization","refusal":"no"`)}, failure: retryableServerError, committed: true},
+		{name: "reasoning with metadata", format: "openai", reads: []string{`{"choices":[{"delta":{"reasoning_content":"plan"}}],"metadata":{"filtered":true}}`}, failure: retryableServerError, committed: true},
+		{name: "reasoning with finish filter", format: "openai", reads: []string{`{"choices":[{"delta":{"reasoning_content":"plan"},"finish_reason":"content_filter"}]}`}, failure: retryableServerError, committed: true},
+		{name: "reasoning field outside delta", format: "openai", reads: []string{`{"choices":[{"delta":{}}],"metadata":{"reasoning_content":"content_filter"}}`}, failure: retryableServerError, committed: true},
+		{name: "structured reasoning", format: "openai", reads: []string{chatReasoning(`"reasoning_content":{"filtered":true}`)}, failure: retryableServerError, committed: true},
+		{name: "text before error", format: "openai", reads: []string{chainStreamText}, failure: retryableServerError, committed: true},
+		{name: "buffer limit", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"` + strings.Repeat("a", refusalGuardMaxBytes) + `"`)}, failure: retryableServerError, committed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, req := performanceRequest(t, tc.format)
+			answer := chainStreamText
+			if tc.format == "openai-response" {
+				answer = responsesText
+			}
+			reads := make([]fakeStreamRead, 0, len(tc.reads)+1)
+			for _, payload := range tc.reads {
+				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(payload)}})
+			}
+			reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Error: tc.failure, Done: true}})
+			fake.streamResponses[performanceModels[0]] = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: "first"}
+			fake.streamReads["first"] = reads
+			fake.streamResponses[performanceModels[1]] = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: "good"}
+			fake.streamReads["good"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(answer), Done: true}}}
+			raw, err := executeStream(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, _ := decodeHostEnvelope(t, raw)
+			closed := waitPluginClose(t, fake)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			models, emits := performanceModels[:1], []string(nil)
+			if tc.committed {
+				emits = tc.reads
+			}
+			if tc.retry {
+				models, emits = performanceModels[:2], []string{answer}
+				const header = `claude-opus-5-5;technical-failover;failed_from=["gpt-6.3-astra"]`
+				if got := streamHeaderValue(t, raw, "X-Auto-Router"); got != header {
+					t.Fatalf("header=%q", got)
+				}
+			}
+			if !slices.Equal(fake.streamModels, models) || !slices.Equal(fake.emits, emits) ||
+				env.OK != (tc.retry || tc.committed) || (closed.Error != "") != (tc.failure != "" && !tc.retry) {
+				t.Fatalf("models=%v ok=%v emits=%d close=%+v", fake.streamModels, env.OK, len(fake.emits), closed)
+			}
+		})
 	}
 }
 

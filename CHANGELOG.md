@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Technical failover retries the exact OpenAI retry notice with a request ID when CLIProxyAPI 8.0.79 loses the HTTP status, while generic `server_error` messages and conflicting codes still stop the chain.
+- Reasoning prose in `choices` deltas and `response.reasoning_summary_text.delta` events no longer blocks a technical failover as if it were refusal metadata.
+
+## [0.5.1] - 2026-12-14
+
 ### Added
 - Plugin 0.5.0 supports `technical_failover` aliases that retry transient failures and empty answers without retrying refusals (#36).
 
