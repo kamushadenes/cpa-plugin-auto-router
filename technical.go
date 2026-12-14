@@ -119,6 +119,9 @@ func technicalFailure(status int, body []byte, err error) bool {
 		}
 		// CLIProxyAPI can send server_error for a 503. It needs an explicit
 		// transient message, and conflicting codes or messages must stop us.
+		// The exact OpenAI retry notice with a request ID is that message:
+		// accept it only in error.message with type server_error; a code
+		// other than server_error or null still vetoes below.
 		transient := false
 		for _, path := range []string{
 			"error.message", "message", "error.code", "error.type", "code", "type",
@@ -126,6 +129,17 @@ func technicalFailure(status int, body []byte, err error) bool {
 		} {
 			value := root.Get(path).String()
 			if value == "" || value == "server_error" || value == "error" {
+				continue
+			}
+			if path == "error.message" && retryableServerErrorMessage.MatchString(value) {
+				// The notice is transient only with type server_error and no
+				// conflicting code anywhere; transientMessage alone must not
+				// rescue a 503 or rate-limit code or a conflicting type.
+				if root.Get("error.type").Str != "server_error" ||
+					!noticeCodeAllowed(root.Get("error.code")) || !noticeCodeAllowed(root.Get("code")) {
+					return false
+				}
+				transient = true
 				continue
 			}
 			// A timeout code alone doesn't distinguish the upstream from the caller.
@@ -151,9 +165,26 @@ func technicalFailure(status int, body []byte, err error) bool {
 // Also veto signals outside the standard fields, e.g. provider filter metadata.
 var stopSignal = regexp.MustCompile(`(?i)refus|policy|filter|safety|safeguard|blocked|moderation|sensitive|invalid|auth|forbidden|permission|cancel|deadline|quota|billing|\btool_call|function_call`)
 
+// The exact OpenAI "you can retry" notice, with a real request ID, is the
+// upstream's own transient marker for CLIProxyAPI's status-less callbacks.
+var retryableServerErrorMessage = regexp.MustCompile(`(?i)^An error occurred while processing your request\. You can retry your request, or contact us through our help center at help\.openai\.com if the error persists\. Please include the request ID ` +
+	`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} in your message\.$`)
+
+// The notice carries no other code: absent, null, or the literal server_error.
+func noticeCodeAllowed(code gjson.Result) bool {
+	return code.Type == gjson.Null || code.Str == "server_error"
+}
+
 // Only these exact JSON null fields are placeholders. Check other keys and
 // string values separately so a placeholder cannot hide a real stop signal.
+// Reasoning prose is model thinking, not error metadata: the reasoning_content
+// string of a choices[].delta or choices[].message, and the delta of a
+// response.reasoning_summary_text.delta event, never veto. Other fields do.
 func hasStopSignal(root gjson.Result, depth int) bool {
+	return hasStopSignalPath(root, depth, "")
+}
+
+func hasStopSignalPath(root gjson.Result, depth int, path string) bool {
 	if depth > 32 {
 		return true
 	}
@@ -162,9 +193,21 @@ func hasStopSignal(root gjson.Result, depth int) bool {
 		if value.Type == gjson.Null && (key.Str == "refusal" || key.Str == "safety_identifier") {
 			return true
 		}
+		child := path
+		if key.Str != "" {
+			child = key.Str
+			if path != "" {
+				child = path + "." + key.Str
+			}
+		}
+		if value.Type == gjson.String && (child == "choices.delta.reasoning_content" ||
+			child == "choices.message.reasoning_content" ||
+			child == "delta" && root.Get("type").Str == "response.reasoning_summary_text.delta") {
+			return true
+		}
 		stop = stopSignal.MatchString(key.Str) ||
 			value.Type == gjson.String && stopSignal.MatchString(value.Str) ||
-			value.Type == gjson.JSON && hasStopSignal(value, depth+1)
+			value.Type == gjson.JSON && hasStopSignalPath(value, depth+1, child)
 		return !stop
 	})
 	return stop
