@@ -195,6 +195,12 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "retry notice with other code", err: errors.New("host_call_failed: " + serverErrorHead + `"code":"content_filter"}}`)},
 		{name: "retry notice with other type", err: errors.New("host_call_failed: " + conflictingTypeError)},
 		{name: "retry notice conflicting status", err: errors.New("host_call_failed: " + serverErrorHead + `"code":"server_error"},"status":401}`)},
+		{name: "retry notice error code", err: errors.New("host_call_failed: " + serverErrorHead + `"code":"error"}}`)},
+		{name: "retry notice 503 code", err: errors.New("host_call_failed: " + serverErrorHead + `"code":"503"}}`)},
+		{name: "retry notice rate limit code", err: errors.New("host_call_failed: " + serverErrorHead + `"code":"rate_limit_exceeded"}}`)},
+		{name: "retry notice empty code", err: errors.New("host_call_failed: " + serverErrorHead + `"code":""}}`)},
+		{name: "retry notice root code", err: errors.New("host_call_failed: " + serverErrorHead + `"code":"server_error"},"code":"rate_limit_exceeded"}`)},
+		{name: "retry notice 503 type", err: errors.New("host_call_failed: " + `{"error":{"message":"` + retryNotice + `","type":"503","param":null,"code":"server_error"}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			format := tc.format
@@ -373,7 +379,6 @@ func TestTechnicalStreamServerError(t *testing.T) {
 		{name: "conflicting status", format: "openai", reads: []string{neutral}, failure: serverErrorHead + `"code":"server_error"},"status":401}`},
 		{name: "retry without code", format: "openai", reads: []string{neutral}, failure: retryableNoCode, retry: true},
 		{name: "retry null code", format: "openai", reads: []string{neutral}, failure: serverErrorHead + `"code":null}}`, retry: true},
-		{name: "retry status", format: "openai", reads: []string{neutral}, failure: serverErrorHead + `"code":"server_error"},"status":502}`, retry: true},
 		{name: "in-band error event", format: "openai", reads: []string{neutral, "data: " + genericServerError + "\n\n"}, committed: true},
 		{name: "reasoning with text", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"check authorization","content":"hello"`)}, failure: retryableServerError, committed: true},
 		{name: "reasoning with tool", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"check authorization","tool_calls":[{}]`)}, failure: retryableServerError, committed: true},

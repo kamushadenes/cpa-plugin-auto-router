@@ -131,7 +131,14 @@ func technicalFailure(status int, body []byte, err error) bool {
 			if value == "" || value == "server_error" || value == "error" {
 				continue
 			}
-			if path == "error.message" && root.Get("error.type").Str == "server_error" && retryableServerErrorMessage.MatchString(value) {
+			if path == "error.message" && retryableServerErrorMessage.MatchString(value) {
+				// The notice is transient only with type server_error and no
+				// conflicting code anywhere; transientMessage alone must not
+				// rescue a 503 or rate-limit code or a conflicting type.
+				if root.Get("error.type").Str != "server_error" ||
+					!noticeCodeAllowed(root.Get("error.code")) || !noticeCodeAllowed(root.Get("code")) {
+					return false
+				}
 				transient = true
 				continue
 			}
@@ -162,6 +169,11 @@ var stopSignal = regexp.MustCompile(`(?i)refus|policy|filter|safety|safeguard|bl
 // upstream's own transient marker for CLIProxyAPI's status-less callbacks.
 var retryableServerErrorMessage = regexp.MustCompile(`(?i)^An error occurred while processing your request\. You can retry your request, or contact us through our help center at help\.openai\.com if the error persists\. Please include the request ID ` +
 	`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} in your message\.$`)
+
+// The notice carries no other code: absent, null, or the literal server_error.
+func noticeCodeAllowed(code gjson.Result) bool {
+	return code.Type == gjson.Null || code.Str == "server_error"
+}
 
 // Only these exact JSON null fields are placeholders. Check other keys and
 // string values separately so a placeholder cannot hide a real stop signal.
