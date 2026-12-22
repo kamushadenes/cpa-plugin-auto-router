@@ -303,6 +303,10 @@ var conflictingCatalogErrors = []struct{ name, payload string }{
 	{"ambiguous code", `{"error":{"message":"model_not_found","code":"server_error"}}`},
 	{"text output", `{"choices":[{"message":{"content":"hello"}}],"error":{"message":"model_not_found"}}`},
 	{"tool output", `{"output":[{"type":"function_call"}],"error":{"message":"model_not_found"}}`},
+	{"responses output text", `{"output_text":"hello","error":{"message":"model_not_found"}}`},
+	{"nested responses output text", `{"response":{"output_text":"hello"},"error":{"message":"model_not_found"}}`},
+	{"nested responses output", `{"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]},"error":{"message":"model_not_found"}}`},
+	{"nested responses tool output", `{"response":{"output":[{"type":"function_call"}]},"error":{"message":"model_not_found"}}`},
 }
 
 // The veto holds in the classifier and in both request paths: a conflicting
@@ -362,6 +366,10 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "bare 500", status: 500},
 		{name: "callback refusal", err: errors.New(`host_call_failed: HTTP 500: claude refusal (cyber)`)},
 		{name: "callback filter", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"content_filter"}}`)},
+		{name: "transient responses output text", err: errors.New(`host_call_failed: {"output_text":"hello","error":{"message":"Service unavailable"}}`)},
+		{name: "transient nested output text", err: errors.New(`host_call_failed: {"response":{"output_text":"hello"},"error":{"message":"Service unavailable"}}`)},
+		{name: "transient nested output", err: errors.New(`host_call_failed: {"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]},"error":{"message":"Service unavailable"}}`)},
+		{name: "transient nested tool", err: errors.New(`host_call_failed: {"response":{"output":[{"type":"function_call"}]},"error":{"message":"Service unavailable"}}`)},
 		{name: "callback auth", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":401}}`)},
 		{name: "model not found with auth conflict", err: errors.New(`host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","type":"authentication_error","code":"model_not_found"}}`)},
 		{name: "model not found with filter conflict", err: errors.New(`host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","type":"model_not_found","code":"content_filter"}}`)},

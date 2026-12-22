@@ -243,6 +243,15 @@ func modelUnavailableConflictJSON(root gjson.Result, depth int, budget *int) boo
 	return conflict
 }
 
+func hasTechnicalOutput(root gjson.Result) bool {
+	for _, path := range []string{"choices", "output", "output_text", "response.output", "response.output_text"} {
+		if root.Get(path).Exists() {
+			return true
+		}
+	}
+	return false
+}
+
 func modelUnavailableFailure(status int, message string) bool {
 	if permanentClientStatus(status) || message == "" {
 		return false
@@ -257,7 +266,7 @@ func modelUnavailableFailure(status int, message string) bool {
 	}
 	root := gjson.Parse(message)
 	// An answer or a tool call in the same payload is output, not a catalog miss.
-	if root.Get("choices").Exists() || root.Get("output").Exists() {
+	if hasTechnicalOutput(root) {
 		return false
 	}
 	budget := 256
@@ -310,7 +319,7 @@ func technicalFailure(status int, body []byte, err error) bool {
 	}
 	if strings.HasPrefix(message, "{") && gjson.Valid(message) {
 		root := gjson.Parse(message)
-		if root.Get("choices").Exists() || root.Get("output").Exists() || stopSignal.MatchString(message) {
+		if hasTechnicalOutput(root) || stopSignal.MatchString(message) {
 			return false
 		}
 		// CLIProxyAPI can send server_error for a 503. It needs an explicit
