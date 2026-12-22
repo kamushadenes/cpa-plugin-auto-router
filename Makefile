@@ -6,7 +6,7 @@ VERSION := $(shell grep -m1 -E '^[[:space:]]+Version:[[:space:]]+"' plugin.go | 
 GIT_SHA := $(shell git rev-parse --short HEAD)
 PLUGIN_FILE := auto-router-v$(VERSION).so
 # Production proxy runs in LXC 139 (see docs/runbook-production.md); ~/cliproxyapi is retired.
-PROD_HOST := root@10.23.23.12
+PROD_HOST := root@10.9.60.139
 PROD_CONFIG := /opt/cliproxy/config.yaml
 INSTALL_DIR := /opt/cliproxy/plugins
 TEST_INSTALL_DIR := /home/hermes/cliproxyapi-test/plugins

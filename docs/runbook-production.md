@@ -8,12 +8,12 @@ Since 2026-09-29 the production proxy runs in **LXC 139 `cliproxy`** (Proxmox no
 
 | Item | Value |
 |---|---|
-| Host | `root@10.23.23.12` (SSH key of hermes-chloe) |
+| Host | `root@10.9.60.139` (SSH key of hermes-chloe) |
 | Service | system unit `cliproxyapi.service`, runs as user `cliproxy` |
 | Proxy root | `/opt/cliproxy` (`config.yaml`, `auth/`, `plugins/`) |
 | Plugin binary | `/opt/cliproxy/plugins/auto-router-v<version>.so` (exactly one file) |
 | Plugin table and secrets | `/opt/cliproxy/plugins/auto-router/` (`models.yaml`, `env`, `api-key`) |
-| Endpoint | `http://10.23.23.12:8317/v1` |
+| Endpoint | `http://10.9.60.139:8317/v1` |
 
 `localhost:8317` on hermes-chloe is now only a TCP forwarder (`cliproxy-forward.socket` user unit) to the LXC. `~/cliproxyapi/` on hermes-chloe is the **retired** proxy: its `cliproxyapi.service` user unit is disabled and must stay off, because the OAuth refresh tokens rotate and two proxies with the same credentials invalidate each other. Anything written to `~/cliproxyapi/plugins/` never reaches production.
 
@@ -37,21 +37,21 @@ Approved-checkout note: this block assumes the approved artifact checkout at `~/
 make install
 
 # 2. Table (only when it changed)
-scp table/models.yaml root@10.23.23.12:/opt/cliproxy/plugins/auto-router/models.yaml
-ssh root@10.23.23.12 'chown cliproxy:cliproxy /opt/cliproxy/plugins/auto-router/models.yaml'
+scp table/models.yaml root@10.9.60.139:/opt/cliproxy/plugins/auto-router/models.yaml
+ssh root@10.9.60.139 'chown cliproxy:cliproxy /opt/cliproxy/plugins/auto-router/models.yaml'
 
 # 3. Plugin secret (already in place; only when rotating): single-key env file, 0600, copied file-to-file.
 #    The unit reads it via EnvironmentFile=/opt/cliproxy/plugins/auto-router/env, so a rotation needs
-#    `ssh root@10.23.23.12 systemctl restart cliproxyapi`.
+#    `ssh root@10.9.60.139 systemctl restart cliproxyapi`.
 
 # 4. Verify
-ssh root@10.23.23.12 'journalctl -u cliproxyapi -n 40 --no-pager | grep -i "auto-router"'
+ssh root@10.9.60.139 'journalctl -u cliproxyapi -n 40 --no-pager | grep -i "auto-router"'
 #    expect: pluginhost: plugin hot reloaded plugin_id=auto-router active_version=<new> retired_version=<old>
 #    (after a restart instead: pluginhost: plugin registered plugin_id=auto-router version=<new>)
 #    KEY is a client API key from /opt/cliproxy/config.yaml; the endpoint rejects an unauthenticated
 #    request with 401. Read it into the shell by hand; never print it, log it, or commit it.
-curl -fsS -H "Authorization: Bearer $KEY" http://10.23.23.12:8317/v1/models | grep -o 'auto-router'
-# then send one request with model "auto-router" to http://10.23.23.12:8317/v1/chat/completions
+curl -fsS -H "Authorization: Bearer $KEY" http://10.9.60.139:8317/v1/models | grep -o 'auto-router'
+# then send one request with model "auto-router" to http://10.9.60.139:8317/v1/chat/completions
 
 # 5. Weekly table updater: ~/.config/systemd/user/cpa-auto-router-update.service already targets
 #    production. It runs the updater against http://127.0.0.1:8317 (the TCP forwarder to the LXC) and
@@ -74,7 +74,7 @@ Needs plugin `0.6.0` and a table written by the updater of that version, so mode
 
 ```bash
 # 1. The table carries owners (the weekly service writes it; a count of 0 means the old updater wrote it).
-ssh root@10.23.23.12 'grep -c "^    owner:" /opt/cliproxy/plugins/auto-router/models.yaml'
+ssh root@10.9.60.139 'grep -c "^    owner:" /opt/cliproxy/plugins/auto-router/models.yaml'
 # 2. Provider keys. The OAuth credentials are "codex" (OpenAI) and "claude" (Anthropic). An
 #    OpenAI-compatible entry is "openai-compatible-<name>": read the name of the OrcaRouter entry
 #    in /opt/cliproxy/config.yaml. A wrong key finds no credential, so the route stays closed.
@@ -82,7 +82,7 @@ ssh root@10.23.23.12 'grep -c "^    owner:" /opt/cliproxy/plugins/auto-router/mo
 #      route_policy:
 #        subscriptions: {openai: codex, anthropic: claude}
 # 4. Verify: decision lines now carry "route":"subscription" and the provider.
-ssh root@10.23.23.12 'journalctl -u cliproxyapi --since "10 min ago" --no-pager | grep -o "\"route\":\"[a-z]*\",\"provider\":\"[a-z-]*\"" | sort | uniq -c'
+ssh root@10.9.60.139 'journalctl -u cliproxyapi --since "10 min ago" --no-pager | grep -o "\"route\":\"[a-z]*\",\"provider\":\"[a-z-]*\"" | sort | uniq -c'
 # 5. After that looks right, add the paid open route under route_policy:
 #        open: {owner: orcarouter, provider: openai-compatible-orcarouter, min_gap: 15}
 #    An open route is picked only for a lead of min_gap points or more, or when no subscription can serve.
@@ -104,6 +104,6 @@ Needs plugin `0.2.3` or later, deployed as above and reviewed. `prose_refusal` o
 # 2. Verify: switches log reason "prose-refusal"; Jev failures log "prose_refusal_unconfirmed"
 #    and keep the primary answer. A plain refusal whose wording the filter does not list
 #    never reaches Jev, so it stays on the primary answer too.
-ssh root@10.23.23.12 'journalctl -u cliproxyapi --since "1 hour ago" --no-pager | grep -E "prose-refusal|prose_refusal_unconfirmed"'
+ssh root@10.9.60.139 'journalctl -u cliproxyapi --since "1 hour ago" --no-pager | grep -E "prose-refusal|prose_refusal_unconfirmed"'
 # Rollback: remove the key or set `prose_refusal: false` (hot-reload).
 ```
