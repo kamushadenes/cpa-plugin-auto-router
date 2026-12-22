@@ -508,10 +508,11 @@ def test_cli_accepts_catalog_key_file_alongside_env(monkeypatch, tmp_path):
         return b"[]"
     monkeypatch.setattr(
         cli.sources,
-        "modelsdev",
-        lambda fetcher, catalog_ids: {
-            "gpt-6-astra": {"vision": True, "cost": {"input": 10, "output": 50}}
-        },
+        "modelsdev_report",
+        lambda fetcher, catalog_ids: (
+            {"gpt-6-astra": {"vision": True, "cost": {"input": 10, "output": 50}}},
+            {},
+        ),
     )
     monkeypatch.setattr(cli, "fetch", fake_fetch)
     rc = cli.main(

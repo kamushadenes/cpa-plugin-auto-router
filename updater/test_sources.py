@@ -337,6 +337,7 @@ def test_modelsdev_extracts_positive_integer_context_windows(caplog):
             "vision": True,
             "cost": {"input": 0.14, "output": 0.28},
             "context_window": 1048576,
+            "open": True,
         },
     }
     assert "gpt-6-astra-pro" not in caps
@@ -372,6 +373,7 @@ def test_modelsdev_preserves_published_zero_cost():
             "vision": True,
             "cost": {"input": 0.0, "output": 0.0},
             "context_window": 1048576,
+            "open": True,
         }
     }
 

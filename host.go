@@ -163,20 +163,21 @@ func execute(raw []byte) ([]byte, error) {
 		model := routedModel(decision)
 		responseRaw, callErr := hostCall(pluginabi.MethodHostModelExecute, hostModelExecutionRequest{
 			HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
-				EntryProtocol: req.SourceFormat,
-				ExitProtocol:  req.SourceFormat,
-				Model:         model,
-				Stream:        false,
-				Body:          retryBody(req, failed, decision, routeCtx),
-				Headers:       req.Headers,
-				Query:         req.Query,
-				Alt:           req.Alt,
+				EntryProtocol:  req.SourceFormat,
+				ExitProtocol:   req.SourceFormat,
+				Model:          model,
+				Stream:         false,
+				Body:           retryBody(req, failed, decision, routeCtx),
+				Headers:        req.Headers,
+				Query:          req.Query,
+				Alt:            req.Alt,
+				ForcedProvider: decision.Provider,
 			},
 			HostCallbackID: req.HostCallbackID,
 		})
 		if callErr != nil {
 			lastErr = callErr
-			if !retryableHostFailure(0, callErr) || attempt+1 == maxHostAttempts {
+			if !(retryableHostFailure(0, callErr) || forcedRouteAbsent(decision.Provider, callErr)) || attempt+1 == maxHostAttempts {
 				return errorEnvelope("executor_error", callErr.Error()), nil
 			}
 		} else {
@@ -201,7 +202,7 @@ func execute(raw []byte) ([]byte, error) {
 				return okEnvelope(pluginapi.ExecutorResponse{Payload: hostResponse.Body, Headers: headers})
 			}
 			lastErr = fmt.Errorf("host model status %d: %s", hostResponse.StatusCode, string(hostResponse.Body))
-			if !retryableHostFailure(hostResponse.StatusCode, lastErr) || attempt+1 == maxHostAttempts {
+			if !(retryableHostFailure(hostResponse.StatusCode, lastErr) || forcedRouteAbsent(decision.Provider, lastErr)) || attempt+1 == maxHostAttempts {
 				return errorEnvelope("executor_error", lastErr.Error()), nil
 			}
 		}
@@ -247,7 +248,7 @@ func executeStream(raw []byte) ([]byte, error) {
 	var ready hostStreamReady
 	var lastErr error
 	for attempt := range maxHostAttempts {
-		ready, lastErr = openHostStream(context.Background(), req, routedModel(decision), retryBody(req, failed, decision, routeCtx))
+		ready, lastErr = openHostStreamVia(context.Background(), req, routedModel(decision), decision.Provider, retryBody(req, failed, decision, routeCtx))
 		if lastErr == nil {
 			break
 		}
@@ -255,7 +256,7 @@ func executeStream(raw []byte) ([]byte, error) {
 		if statusErr, ok := errors.AsType[*hostStreamStatusError](lastErr); ok {
 			status = statusErr.status
 		}
-		if !retryableHostFailure(status, lastErr) || attempt+1 == maxHostAttempts {
+		if !(retryableHostFailure(status, lastErr) || forcedRouteAbsent(decision.Provider, lastErr)) || attempt+1 == maxHostAttempts {
 			closePluginStream(pluginStreamID, lastErr.Error())
 			endPluginStream()
 			return errorEnvelope("executor_error", lastErr.Error()), nil
@@ -402,16 +403,23 @@ type hostStreamReady struct {
 }
 
 func openHostStream(ctx context.Context, req rpcExecutorRequest, model string, body []byte) (hostStreamReady, error) {
+	return openHostStreamVia(ctx, req, model, "", body)
+}
+
+// openHostStreamVia opens a host stream; a non-empty provider restricts the host to that
+// provider's credentials.
+func openHostStreamVia(ctx context.Context, req rpcExecutorRequest, model, provider string, body []byte) (hostStreamReady, error) {
 	responseRaw, err := hostCall(pluginabi.MethodHostModelExecuteStream, hostModelExecutionRequest{
 		HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
-			EntryProtocol: req.SourceFormat,
-			ExitProtocol:  req.SourceFormat,
-			Model:         model,
-			Stream:        true,
-			Body:          body,
-			Headers:       req.Headers,
-			Query:         req.Query,
-			Alt:           req.Alt,
+			EntryProtocol:  req.SourceFormat,
+			ExitProtocol:   req.SourceFormat,
+			Model:          model,
+			Stream:         true,
+			Body:           body,
+			Headers:        req.Headers,
+			Query:          req.Query,
+			Alt:            req.Alt,
+			ForcedProvider: provider,
 		},
 		HostCallbackID: req.HostCallbackID,
 	})
@@ -564,6 +572,7 @@ func nextFailoverDecision(current decide.Decision, routeCtx routeContext, failed
 		Exclude: func(model string) bool {
 			return failed[model] || excluded(model)
 		},
+		Policy: routingPolicy(tb),
 	}, current.State, true)
 	if err != nil {
 		return decide.Decision{}, err
@@ -615,9 +624,19 @@ func logFailover(req rpcExecutorRequest, decision decide.Decision, routeCtx rout
 		"context_filtered":      decision.ContextFiltered,
 		"failed_from":           append([]string(nil), failed...),
 	}
+	if decision.Route != "" {
+		fields["route"], fields["provider"] = decision.Route, decision.Provider
+	}
 	payload, _ := json.Marshal(fields)
 	hostLog(req.HostCallbackID, "info", string(payload), nil)
 	stats.recordDecision(time.Now(), decision.Model, decision.Tier, reason, 0, fields["session"].(string))
+}
+
+// forcedRouteAbsent reports that the host found no credential of the forced provider
+// for the model (auth_not_found). The route does not exist, so the router moves on to
+// the next eligible model instead of failing the request.
+func forcedRouteAbsent(provider string, err error) bool {
+	return provider != "" && err != nil && strings.Contains(strings.ToLower(err.Error()), "auth_not_found")
 }
 
 // ponytail: match transport errors by text on this host version; switch to numeric status if a future host exposes it.

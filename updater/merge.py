@@ -50,12 +50,21 @@ class Model:
     cost: Cost
     scores: dict[str, list[Score]] = field(default_factory=dict)
     context_window: int = 0
+    # Catalog owned_by and models.dev open_weights, so the plugin can tell subscription
+    # and open routes apart. Old tables carry neither.
+    owner: str = ""
+    open: bool = False
 
 @dataclass
 class Table:
     generated_at: str = ""
     benchmarks: dict[str, Any] = field(default_factory=dict)
     models: dict[str, Model] = field(default_factory=dict)
+    # Catalog ids that are not models of the table, each with the reason and first-seen date.
+    pending: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+PENDING_STATUSES = {"excluded", "pending"}
 
 
 class ValidationError(ValueError):
@@ -73,19 +82,27 @@ def _normalise_effort(value: Any) -> str | None:
 def _plain(value: Any) -> Any:
     """Convert our dataclasses to the public YAML shape, never internals."""
     if isinstance(value, Table):
-        return {
+        result = {
             "generated_at": value.generated_at,
             "benchmarks": _plain(value.benchmarks),
             "models": _plain(value.models),
         }
+        if value.pending:
+            result["pending"] = _plain(value.pending)
+        return result
     if isinstance(value, Model):
-        return {
+        result = {
             "tier": value.tier,
             "vision": value.vision,
             "cost": _plain(value.cost),
             "scores": _plain(value.scores),
             "context_window": value.context_window,
         }
+        if value.owner:
+            result["owner"] = value.owner
+        if value.open:
+            result["open"] = True
+        return result
     if isinstance(value, Cost):
         return {"input": value.input, "output": value.output}
     if isinstance(value, Score):
@@ -150,6 +167,10 @@ def validate(value: Any) -> None:
         tier = model.get("tier")
         if tier not in VALID_TIERS:
             raise ValidationError(f"model {model_id}: invalid tier {tier!r}")
+        if not isinstance(model.get("owner", ""), str):
+            raise ValidationError(f"model {model_id}: owner must be a string")
+        if not isinstance(model.get("open", False), bool):
+            raise ValidationError(f"model {model_id}: open must be a boolean")
         scores = model.get("scores", {})
         if not isinstance(scores, Mapping):
             raise ValidationError(f"model {model_id}: scores must be a mapping")
@@ -193,6 +214,17 @@ def validate(value: Any) -> None:
                         f"model {model_id}: score in {benchmark_id} has negative margin"
                     )
                 _number(entry.get("value"), "value")
+    pending = raw.get("pending", {})
+    if not isinstance(pending, Mapping):
+        raise ValidationError("pending must be a mapping")
+    for model_id, item in pending.items():
+        if (
+            not isinstance(item, Mapping)
+            or item.get("status") not in PENDING_STATUSES
+            or not isinstance(item.get("reason"), str)
+            or not isinstance(item.get("since"), str)
+        ):
+            raise ValidationError(f"pending {model_id}: needs status, reason and since")
 
 
 def _benchmark_map(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -229,6 +261,8 @@ def _model(model_id: str, value: Mapping[str, Any]) -> Model:
             for benchmark_id, entries in (value.get("scores") or {}).items()
         },
         context_window=int(value.get("context_window", 0)),
+        owner=str(value.get("owner", "") or ""),
+        open=bool(value.get("open", False)),
     )
 
 
@@ -239,6 +273,10 @@ def _table(raw: Mapping[str, Any]) -> Table:
         models={
             str(model_id): _model(str(model_id), value)
             for model_id, value in (raw.get("models") or {}).items()
+        },
+        pending={
+            str(model_id): {str(k): str(v) for k, v in item.items()}
+            for model_id, item in (raw.get("pending") or {}).items()
         },
     )
 
@@ -301,6 +339,8 @@ def _clone_model(model: Model) -> Model:
         cost=Cost(model.cost.input, model.cost.output),
         scores={benchmark: list(scores) for benchmark, scores in model.scores.items()},
         context_window=model.context_window,
+        owner=model.owner,
+        open=model.open,
     )
 
 
@@ -310,6 +350,7 @@ def merge(
     catalog_ids: set[str] | Iterable[str],
     tiers: Mapping[str, str],
     caps: Mapping[str, Any],
+    owners: Mapping[str, str] | None = None,
 ) -> Table:
     """Merge fresh source rows into the last valid table without regressions."""
     catalog = {str(model_id) for model_id in catalog_ids}
@@ -329,9 +370,11 @@ def merge(
             if previous is not None:
                 model = _clone_model(previous)
                 model.tier = tiers[model_id]
+                model.owner = (owners or {}).get(model_id, model.owner)
                 capability = _capability(caps, model_id)
                 if capability is not None:
                     model.vision, model.cost, context_window = capability
+                    model.open = caps[model_id].get("open") is True
                     if context_window is not None:
                         model.context_window = context_window
                 models[model_id] = model
@@ -353,6 +396,8 @@ def merge(
             cost=cost,
             scores={},
             context_window=context_window or 0,
+            owner=(owners or {}).get(model_id, ""),
+            open=caps[model_id].get("open") is True,
         )
 
     benchmark_info = _declared_benchmarks(old)

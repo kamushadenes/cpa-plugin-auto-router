@@ -128,17 +128,66 @@ def _eee_effort(result: dict[str, Any], document: dict[str, Any]) -> str | None:
 
 
 
+EEE_SOURCES = ("vals-ai", "llm-stats", "artificial-analysis-llms")
+
+
+def _eee_dirs(fetch: Fetch, url: str) -> list[str]:
+    listing = json.loads(fetch(url))
+    if not isinstance(listing, list):
+        raise ValueError("tree response is not a list")
+    return [
+        item["path"].rsplit("/", 1)[-1]
+        for item in listing
+        if isinstance(item, dict) and item.get("type") == "directory" and isinstance(item.get("path"), str)
+    ]
+
+
+def _eee_discover(
+    fetch: Fetch, wanted: set[str]
+) -> dict[str, tuple[tuple[str, str, str], ...]]:
+    """Find the datastore directories whose name is exactly a catalog id without curated aliases."""
+    found: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+    for source in EEE_SOURCES:
+        try:
+            orgs = _eee_dirs(fetch, f"{EEE_TREE}/{source}")
+        except Exception as exc:
+            log.warning("source failed: eee %s: %s", source, exc)
+            continue
+        for org in orgs:
+            try:
+                names = _eee_dirs(fetch, f"{EEE_TREE}/{source}/{org}")
+            except Exception as exc:
+                log.warning("source failed: eee %s/%s: %s", source, org, exc)
+                continue
+            for name in names:
+                model_id = aliases.dynamic_match_dir(name, org)
+                if model_id in wanted:
+                    found.setdefault((model_id, source), []).append((source, org, name))
+    result: dict[str, list[tuple[str, str, str]]] = {}
+    for (model_id, source), places in found.items():
+        if len(places) > 1:
+            log.warning("ambiguous eee directories for %s in %s: %s", model_id, source, places)
+            continue
+        result.setdefault(model_id, []).extend(places)
+    return {model_id: tuple(places) for model_id, places in result.items()}
+
+
+def _eee_locations(fetch: Fetch, catalog_ids: set[str]):
+    for model_id in aliases.CATALOG_IDS:
+        entries = aliases.EEE_MODELS[model_id]
+        if model_id in catalog_ids and entries is not None:
+            yield model_id, entries
+    wanted = {model_id for model_id in aliases.dynamic_ids() if model_id in catalog_ids}
+    if wanted:
+        yield from _eee_discover(fetch, wanted).items()
+
+
 def eee(fetch: Fetch, catalog_ids: set[str]) -> list[Row]:
     newest: dict[
         tuple[str, str, str, str | None],
         tuple[tuple[str, str], dict[str, Any], dict[str, Any]],
     ] = {}
-    for model_id in aliases.CATALOG_IDS:
-        if model_id not in catalog_ids:
-            continue
-        entries = aliases.EEE_MODELS[model_id]
-        if entries is None:
-            continue
+    for model_id, entries in _eee_locations(fetch, catalog_ids):
         for source, org, model_dir in entries:
             tree_url = f"{EEE_TREE}/{source}/{org}/{model_dir}"
             try:
@@ -454,7 +503,76 @@ def arena(fetch: Fetch) -> list[Row]:
     return rows
 
 
+def _modelsdev_capability(model: dict[str, Any]) -> dict[str, Any] | None:
+    cost = model.get("cost") or {}
+    input_cost = _number(cost.get("input"))
+    output_cost = _number(cost.get("output"))
+    modalities = model.get("modalities")
+    inputs = modalities.get("input") if isinstance(modalities, dict) else None
+    if (
+        input_cost is None
+        or output_cost is None
+        or input_cost < 0
+        or output_cost < 0
+        or not isinstance(inputs, list)
+    ):
+        return None
+    capability: dict[str, Any] = {
+        "vision": "image" in inputs,
+        "cost": {"input": input_cost, "output": output_cost},
+    }
+    limit = model.get("limit")
+    context_window = limit.get("context") if isinstance(limit, dict) else None
+    if isinstance(context_window, int) and not isinstance(context_window, bool) and context_window > 0:
+        capability["context_window"] = context_window
+    if model.get("open_weights") is True:
+        capability["open"] = True
+    return capability
+
+
+Issue = tuple[str, str]
+
+
+def _dynamic_capability(
+    models: dict[str, Any], model_id: str, owner: str
+) -> tuple[dict[str, Any] | None, Issue | None]:
+    """Capability of a catalog id from its owner's own models.dev provider, or why not."""
+    wanted = aliases.canonical(model_id)
+    matches = [
+        model
+        for key, model in models.items()
+        if isinstance(model, dict) and aliases.canonical(key.rsplit("/", 1)[-1]) == wanted
+    ]
+    if not matches:
+        return None, ("insufficient-metadata", f"no models.dev entry under provider {owner}")
+    found: list[dict[str, Any]] = []
+    problems: list[Issue] = []
+    for model in matches:
+        modalities = model.get("modalities") if isinstance(model.get("modalities"), dict) else {}
+        outputs, inputs = modalities.get("output"), modalities.get("input")
+        capability = _modelsdev_capability(model)
+        if isinstance(outputs, list) and ("text" not in outputs or (isinstance(inputs, list) and "text" not in inputs)):
+            problems.append(("non-chat", f"models.dev modalities {inputs}->{outputs}"))
+        elif capability is None:
+            problems.append(("insufficient-metadata", "models.dev entry has no complete cost or modalities"))
+        elif "context_window" not in capability:
+            problems.append(("insufficient-metadata", "models.dev entry has no context window"))
+        else:
+            found.append(capability)
+    if problems and not found:
+        return None, next((p for p in problems if p[0] == "non-chat"), problems[0])
+    if problems or any(capability != found[0] for capability in found):
+        return None, ("ambiguous", f"{len(matches)} models.dev entries under provider {owner} disagree")
+    return found[0], None
+
+
 def modelsdev(fetch: Fetch, catalog_ids: set[str]) -> dict[str, dict[str, Any]]:
+    return modelsdev_report(fetch, catalog_ids)[0]
+
+
+def modelsdev_report(
+    fetch: Fetch, catalog_ids: set[str]
+) -> tuple[dict[str, dict[str, Any]], dict[str, Issue]]:
     payload = json.loads(fetch(MODELSDEV_URL))
     if not isinstance(payload, dict):
         raise ValueError("models.dev response is not an object")
@@ -476,30 +594,27 @@ def modelsdev(fetch: Fetch, catalog_ids: set[str]) -> dict[str, dict[str, Any]]:
                 continue
             if not isinstance(model, dict):
                 continue
-            cost = model.get("cost") or {}
-            input_cost = _number(cost.get("input"))
-            output_cost = _number(cost.get("output"))
-            modalities = model.get("modalities")
-            inputs = modalities.get("input") if isinstance(modalities, dict) else None
-            if (
-                input_cost is None
-                or output_cost is None
-                or input_cost < 0
-                or output_cost < 0
-                or not isinstance(inputs, list)
-            ):
+            capability = _modelsdev_capability(model)
+            if capability is None:
                 log.warning("incomplete modelsdev capabilities %s %s", model_id, source_id)
                 continue
-            capability: dict[str, Any] = {
-                "vision": "image" in inputs,
-                "cost": {"input": input_cost, "output": output_cost},
-            }
-            limit = model.get("limit")
-            context_window = limit.get("context") if isinstance(limit, dict) else None
-            if isinstance(context_window, int) and not isinstance(context_window, bool) and context_window > 0:
-                capability["context_window"] = context_window
             result[model_id] = capability
-    return result
+    issues: dict[str, Issue] = {}
+    for model_id, owner in aliases.dynamic_ids().items():
+        if model_id not in catalog_ids:
+            continue
+        provider = payload.get(owner)
+        models = provider.get("models") if isinstance(provider, dict) else None
+        if not isinstance(models, dict):
+            issues[model_id] = ("insufficient-metadata", f"no models.dev provider {owner}")
+            continue
+        capability, issue = _dynamic_capability(models, model_id, owner)
+        if capability is not None:
+            result[model_id] = capability
+        elif issue is not None:
+            issues[model_id] = issue
+            log.warning("modelsdev %s: %s: %s", model_id, issue[0], issue[1])
+    return result, issues
 
 
 def _rsc_arrays(data: bytes, key: str) -> list[list[Any]]:
