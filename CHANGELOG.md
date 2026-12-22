@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The performance alias now falls through models absent from a provider catalog (#48).
-- Catalog failover stops when the same payload also carries auth, policy, filter, or a permanent status, nested or not (#48).
+- Catalog failover stops for active auth, policy, filter, or permanent status signals, including nested signals (#48).
 - The weekly updater unit template publishes the table to the current cliproxy LXC (`root@10.9.60.139`), not the retired host (#45).
 - Production docs and Makefile now target the cliproxy LXC at `root@10.9.60.139` (#44).
 

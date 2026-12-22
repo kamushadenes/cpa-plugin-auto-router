@@ -250,6 +250,43 @@ func TestModelUnavailableConflicts(t *testing.T) {
 	}
 }
 
+func TestModelUnavailableConflictKeys(t *testing.T) {
+	for _, key := range []string{"author", "authority", "authorization_hint"} {
+		t.Run(key, func(t *testing.T) {
+			message := `{"error":{"message":"model_not_found","details":{"` + key + `":"provider"}}}`
+			if !modelUnavailableFailure(0, message) {
+				t.Fatal("innocent metadata prevented retry")
+			}
+		})
+	}
+	for _, key := range []string{"policy", "filter", "refusal", "auth", "safety", "blocked", "moderation", "permission", "cancel", "deadline", "quota", "billing", "policy_decision", "contentFilter", "tool-calls"} {
+		for _, value := range []string{"null", "false", "0", `""`} {
+			t.Run(key+"/"+value, func(t *testing.T) {
+				message := `{"error":{"message":"model_not_found","details":{"` + key + `":` + value + `}}}`
+				if !modelUnavailableFailure(0, message) {
+					t.Fatal("inactive metadata prevented retry")
+				}
+			})
+		}
+		for _, value := range []string{"true", "1", `"denied"`} {
+			t.Run(key+"/"+value, func(t *testing.T) {
+				message := `{"error":{"message":"model_not_found","details":{"` + key + `":` + value + `}}}`
+				if modelUnavailableFailure(0, message) {
+					t.Fatal("active conflict allowed retry")
+				}
+			})
+		}
+	}
+	for _, field := range []string{`"status":401`, `"code":"403"`, `"author":"authentication failed"`} {
+		t.Run(field, func(t *testing.T) {
+			message := `{"error":{"message":"model_not_found","details":{` + field + `}}}`
+			if modelUnavailableFailure(0, message) {
+				t.Fatal("conflicting value allowed retry")
+			}
+		})
+	}
+}
+
 func TestTechnicalStopsOnFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, format, body string

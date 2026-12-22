@@ -109,16 +109,42 @@ func statusField(key string) bool {
 	return false
 }
 
-// Bounded, fail-closed scan of the whole payload: a conflicting signal can sit
-// in a key, in the same string as the unavailability notice, or in a nested
-// status number, so exceeding the depth or the node budget also vetoes.
+// Conflict keys are exact after removing separators, so author is not auth.
+func modelUnavailableConflictKey(key string) bool {
+	key = strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
+	switch key {
+	case "refusal", "refused", "policy", "policydecision", "contentpolicy", "filter", "filtered", "contentfilter",
+		"safety", "safeguard", "blocked", "moderation", "sensitive", "auth", "authentication", "authorization",
+		"forbidden", "permission", "cancel", "canceled", "cancelled", "deadline", "quota", "billing",
+		"toolcall", "toolcalls", "functioncall", "functioncalls":
+		return true
+	}
+	return false
+}
+
+func activeConflictValue(value gjson.Result) bool {
+	switch value.Type {
+	case gjson.Null, gjson.False:
+		return false
+	case gjson.Number:
+		return value.Num != 0
+	case gjson.String:
+		return strings.TrimSpace(value.Str) != ""
+	case gjson.JSON:
+		return strings.TrimSpace(value.Raw) != "{}" && strings.TrimSpace(value.Raw) != "[]"
+	default:
+		return true
+	}
+}
+
+// The whole payload is scanned; depth and node limits fail closed.
 func modelUnavailableConflictJSON(root gjson.Result, depth int, budget *int) bool {
 	if depth > 8 {
 		return true
 	}
 	conflict := false
 	root.ForEach(func(key, value gjson.Result) bool {
-		if *budget--; *budget < 0 || modelUnavailableConflict.MatchString(key.Str) {
+		if *budget--; *budget < 0 || modelUnavailableConflictKey(key.Str) && activeConflictValue(value) {
 			conflict = true
 			return false
 		}
