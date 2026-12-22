@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Opt-in `prose_refusal` on technical failover aliases moves to the next model on a Jev-confirmed refusal, streaming included (#50).
+
+### Changed
+- Technical failover aliases move to the next model when an answer ends in a `content_filter` refusal (#50).
+
 ### Fixed
 - Technical failover stops when an error includes response output (#49).
 - The performance alias now falls through models absent from a provider catalog (#48).
