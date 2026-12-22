@@ -49,6 +49,52 @@ type pluginConfig struct {
 	// dashboard's cost estimate; StatsDir holds one JSON file per day.
 	Prices   map[string]modelPrice `yaml:"prices"`
 	StatsDir string                `yaml:"stats_dir"`
+	// RoutePolicy is opt-in: with subscriptions listed, automatic routing stays on them.
+	RoutePolicy routePolicyConfig `yaml:"route_policy"`
+
+	policy *decide.Policy
+}
+
+// routePolicyConfig maps the catalog owners whose models are subscriptions (OAuth
+// credentials) to the host provider key that serves them, and names the one provider
+// that may serve open models. min_gap is the lead in points of a 0 to 100 scale (0.15 on
+// a 0 to 1 scale) an open model needs over the best subscription; 0 means 15.
+type routePolicyConfig struct {
+	Subscriptions map[string]string `yaml:"subscriptions"`
+	Open          struct {
+		Owner    string  `yaml:"owner"`
+		Provider string  `yaml:"provider"`
+		MinGap   float64 `yaml:"min_gap"`
+	} `yaml:"open"`
+}
+
+// build returns nil without a usable subscription route. An open route needs both an
+// owner and a provider; with either missing it stays off.
+func (c routePolicyConfig) build() *decide.Policy {
+	subscriptions := make(map[string]string, len(c.Subscriptions))
+	for owner, provider := range c.Subscriptions {
+		owner, provider = strings.ToLower(strings.TrimSpace(owner)), strings.TrimSpace(provider)
+		if owner != "" && provider != "" {
+			subscriptions[owner] = provider
+		}
+	}
+	if len(subscriptions) == 0 {
+		return nil
+	}
+	policy := &decide.Policy{Subscriptions: subscriptions, OpenGap: c.Open.MinGap}
+	if owner, provider := strings.ToLower(strings.TrimSpace(c.Open.Owner)), strings.TrimSpace(c.Open.Provider); owner != "" && provider != "" {
+		policy.OpenOwner, policy.OpenProvider = owner, provider
+	}
+	return policy
+}
+
+// routingPolicy is the policy to apply to tb: nil when none is configured or when the
+// table predates owner data and cannot tell routes apart.
+func routingPolicy(tb *table.Table) *decide.Policy {
+	if policy := loadedConfig().policy; policy.Applies(tb) {
+		return policy
+	}
+	return nil
 }
 
 type registration struct {
@@ -206,6 +252,7 @@ func configure(raw []byte) error {
 	if cfg.StatsDir == "" {
 		cfg.StatsDir = defaultStatsDir
 	}
+	cfg.policy = cfg.RoutePolicy.build()
 	cfg.RefusalFallback = normalizeRefusalFallback(cfg.RefusalFallback)
 	cfg.TechnicalFailover = normalizeTechnical(cfg)
 	watch, err := table.Watch(cfg.TablePath)
@@ -243,7 +290,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             "auto-router",
-			Version:          "0.5.1",
+			Version:          "0.6.0",
 			Author:           "kamushadenes",
 			GitHubRepository: "https://github.com/kamushadenes/cpa-plugin-auto-router",
 			ConfigFields: []pluginapi.ConfigField{
@@ -260,6 +307,7 @@ func pluginRegistration() registration {
 				{Name: "technical_failover", Type: pluginapi.ConfigFieldTypeString, Description: "Ordered aliases for transient failures and empty answers only."},
 				{Name: "prices", Type: pluginapi.ConfigFieldTypeString, Description: "Dashboard prices in US$ per 1M tokens by model ID (input, output, cache_read, subscription); wins over the table cost."},
 				{Name: "stats_dir", Type: pluginapi.ConfigFieldTypeString, Description: "Directory for the dashboard's daily stats files (default plugins/auto-router/stats)."},
+				{Name: "route_policy", Type: pluginapi.ConfigFieldTypeString, Description: "Opt-in: subscriptions maps a catalog owner to the host provider key of its OAuth credentials; open names the owner, provider and min_gap of the only paid open route. Automatic routing then uses subscriptions first."},
 			},
 		},
 		Capabilities: registrationCapability{
@@ -412,6 +460,7 @@ func reconcileRouteDecision(decision decide.Decision, effective decide.State, ro
 		HasImage:   routeCtx.hasImage,
 		EstTokens:  routeCtx.estTokens,
 		Exclude:    excluded,
+		Policy:     routingPolicy(tb),
 	}, effective, true)
 	if err != nil {
 		return decide.Decision{}, err
@@ -552,7 +601,7 @@ func decideForWithContext(req pluginapi.ModelRouteRequest, prev decide.State, ha
 		episode = signals.ToolErrorEpisode
 		bumped = true
 	}
-	input := decide.Input{Table: tb, Category: category, Difficulty: difficulty, HasImage: signals.Images > 0, EstTokens: estTokens, Exclude: excluded}
+	input := decide.Input{Table: tb, Category: category, Difficulty: difficulty, HasImage: signals.Images > 0, EstTokens: estTokens, Exclude: excluded, Policy: routingPolicy(tb)}
 	decision, err := decide.Next(input, prev, jevOK)
 	if err != nil {
 		return decide.Decision{}, routeMeta{}, routeContext{}, err
@@ -589,6 +638,9 @@ func routeResponse(callbackID, sid string, decision decide.Decision, meta routeM
 		"sensitive":             meta.sensitive,
 		"claim":                 meta.claim,
 		"guard":                 meta.guard,
+	}
+	if decision.Route != "" {
+		fields["route"], fields["provider"] = decision.Route, decision.Provider
 	}
 	payload, err := json.Marshal(fields)
 	if err != nil {

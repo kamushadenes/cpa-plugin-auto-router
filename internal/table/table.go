@@ -61,6 +61,10 @@ type Model struct {
 	ContextWindow int                             `yaml:"context_window"`
 	Cost          struct{ Input, Output float64 } `yaml:"cost"`
 	Scores        map[string][]Score              `yaml:"scores"`
+	// Owner is the catalog's owned_by and Open the models.dev open_weights flag,
+	// both written by the updater. Tables from before routes existed carry neither.
+	Owner string `yaml:"owner"`
+	Open  bool   `yaml:"open"`
 }
 
 type Table struct {

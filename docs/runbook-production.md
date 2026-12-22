@@ -58,14 +58,35 @@ curl -fsS -H "Authorization: Bearer $KEY" http://10.23.23.12:8317/v1/models | gr
 #    writes ~/cliproxyapi/plugins/auto-router/models.yaml, then its ExecStartPost scp's that file to
 #    the LXC as .models.yaml.new, installs it as cliproxy:cliproxy 0600, and atomically renames it
 #    into place over the live models.yaml. No restart: the plugin's mtime watcher hot-reloads the new
-#    table and logs "auto-router table reloaded". A model newly visible in the catalog is still
-#    silently dropped (WARN "no tier") until it has an entry in both table/tiers.yaml and
-#    updater/aliases.py; add both before the next scheduled run picks it up.
+#    table and logs "auto-router table reloaded". A model newly visible in the catalog is
+#    admitted by the next run, or recorded in the table's `pending` section with the reason it
+#    was not (README, "Model discovery"). table/tiers.yaml only pins a tier or excludes a model.
 
 # Rollback: set plugins.configs.auto-router.enabled: false in /opt/cliproxy/config.yaml on the LXC
 # (hot-reload, no restart). To go back to the previous build, install the previous
 # plugins/auto-router-v<old>.so (removing the new one) and append another deploy comment line to
 # config.yaml so the host re-evaluates the plugin set.
+```
+
+## Enabling subscription-first routing
+
+Needs plugin `0.6.0` and a table written by the updater of that version, so models carry `owner` and `open`. Without a subscription listed under `route_policy`, or with an older table, the router behaves as before. Config changes hot-reload; no restart and no downtime.
+
+```bash
+# 1. The table carries owners (the weekly service writes it; a count of 0 means the old updater wrote it).
+ssh root@10.23.23.12 'grep -c "^    owner:" /opt/cliproxy/plugins/auto-router/models.yaml'
+# 2. Provider keys. The OAuth credentials are "codex" (OpenAI) and "claude" (Anthropic). An
+#    OpenAI-compatible entry is "openai-compatible-<name>": read the name of the OrcaRouter entry
+#    in /opt/cliproxy/config.yaml. A wrong key finds no credential, so the route stays closed.
+# 3. Canary: under plugins.configs.auto-router in /opt/cliproxy/config.yaml add only the subscriptions.
+#      route_policy:
+#        subscriptions: {openai: codex, anthropic: claude}
+# 4. Verify: decision lines now carry "route":"subscription" and the provider.
+ssh root@10.23.23.12 'journalctl -u cliproxyapi --since "10 min ago" --no-pager | grep -o "\"route\":\"[a-z]*\",\"provider\":\"[a-z-]*\"" | sort | uniq -c'
+# 5. After that looks right, add the paid open route under route_policy:
+#        open: {owner: orcarouter, provider: openai-compatible-orcarouter, min_gap: 15}
+#    An open route is picked only for a lead of min_gap points or more, or when no subscription can serve.
+# Rollback: remove route_policy (hot reload) or install the previous plugin file as in Deploy.
 ```
 
 ## Enabling prose refusal on a guarded alias

@@ -235,7 +235,92 @@ production catalog (`http://127.0.0.1:8317`, the TCP forwarder to the LXC), writ
 `~/cliproxyapi/plugins/auto-router/models.yaml`, then its `ExecStartPost` publishes that file to the
 LXC and the plugin's mtime watcher hot-reloads it with no restart (see
 [`docs/runbook-production.md`](docs/runbook-production.md)). A model newly visible in the catalog is
-still routed only once it has an entry in both `table/tiers.yaml` and `updater/aliases.py`.
+admitted by the next run and routed once it is in the table (see [Model discovery](#model-discovery)).
+
+## Model discovery
+
+Each run reads the proxy catalog and settles every model in it, so a new release needs no edit in `table/tiers.yaml` or `updater/aliases.py`. A catalog ID ends up in `models` of the generated table or in its `pending` section, never in both. The checks run in this order:
+
+1. An `exclude` entry of `table/tiers.yaml` (an exact ID, or a prefix ending in `*`) or an ID starting with `abliterated-`: excluded, reason `policy`. Every `claude-fable-*` model is excluded this way.
+2. A routing alias (owned by `auto-router`, an ID ending in `auto` or starting with `auto-`, or `codex-auto-review`): excluded, reason `routing-alias`.
+3. A non-chat ID (image, speech, embedding and similar) or a model whose models.dev output has no text: excluded, reason `non-chat`.
+4. Two IDs that differ only in punctuation (`foo-1.5`, `foo-1-5`): pending, reason `ambiguous`. Neither is admitted.
+5. No complete models.dev entry (cost, input modalities, context window) under the provider that owns the ID, as listed by the catalog's `owned_by`: pending, reason `insufficient-metadata`.
+6. Anything else is admitted.
+
+The tier of an admitted model comes from the first rule that applies:
+
+1. Its entry in `table/tiers.yaml`.
+2. The tier it already has in the table.
+3. `claude-opus-*` and `gpt-*-astra` are `top`.
+4. The tier of the model of the same family in `table/tiers.yaml` whose version is closest at or below its own, or the lowest tiered version for a model older than all of them. The family is the ID without its version tokens, so `gpt-6.2-sol` belongs to `gpt-sol`. If that version sits in two tiers the model is pending, reason `ambiguous`.
+5. A family with no tiered model goes by output price per 1M tokens: up to US$1 `flash`, up to US$15 `mid`, above that `top`.
+
+Costs, vision and context window come from that same models.dev entry. A model with curated entries in `updater/aliases.py` keeps using them. For every other model a benchmark label counts only when it equals the catalog ID after case and punctuation are ignored, with at most one reasoning effort and a trailing release date. A label that fits two IDs, a `claude-` ID under another supplier (or a `gpt-` ID outside `openai`), and labels carrying a harness or an abbreviation stay unmapped. A model never inherits a score from another version, family or effort.
+
+A model needs no benchmark to be admitted. Without scores it is a reserve (see [Subscription-first routing](#subscription-first-routing)), and it ranks normally on the run that first finds a matching benchmark row. When a source fails, the rows of the previous table stay.
+
+Every run settles all IDs again, so a pending model is re-checked weekly. `pending` keeps the first date the model was seen with the same reason:
+
+```yaml
+pending:
+  claude-fable-5-2:
+    status: excluded
+    reason: policy
+    detail: "operator policy, brainstorm, design and spec only, when requested by name; never routed"
+    since: "2026-12-22"
+  mystery-1:
+    status: pending
+    reason: insufficient-metadata
+    detail: no models.dev entry under provider orcarouter
+    since: "2026-12-22"
+```
+
+The run also logs one line, for example `discovery admitted=['claude-opus-5-6'] excluded={'policy': 4} pending={'mystery-1': 'insufficient-metadata'}`.
+
+Models also carry `owner` (the catalog's `owned_by`) and `open` (models.dev `open_weights`) so the plugin can tell routes apart. Tables written before this field exist still load.
+
+## Subscription-first routing
+
+By default the router ranks every tiered model as before. Setting `route_policy` makes automatic routing use only two kinds of route, in this order:
+
+1. Subscriptions: models whose table `owner` is listed under `subscriptions`. In production the catalog lists the direct GPT and Claude models as `openai` and `anthropic`, served by the `codex` and `claude` OAuth credentials. The owner is the signal. A model name or prefix proves nothing, and a paid alias from a gateway stays out because its owner is the gateway.
+2. One paid open route: a model with `open: true` whose owner is `open.owner`, executed only through `open.provider`. No other paid model is used.
+
+```yaml
+plugins:
+  configs:
+    auto-router:
+      route_policy:
+        subscriptions: {openai: codex, anthropic: claude}
+        open:
+          owner: orcarouter
+          provider: openai-compatible-orcarouter
+          min_gap: 15
+```
+
+Every automatic request carries the provider of its route as the host's `forced_provider`, so the host can only use that provider's credentials. The host skips credentials that do not list the model, and it returns `auth_not_found` when none is left. The router then treats that route as missing and goes on to the next eligible model. In the CLIProxyAPI sources this was checked against (`sdk/api/handlers/handlers_routing.go`, `sdk/cliproxy/auth/conductor_selection.go`), a forced provider replaces the shared model lookup, and the thinking suffix still resolves. The open models' names are shared by several providers on the host, so the catalog `owned_by` alone does not say which one serves them; forcing the provider is what makes the route exclusive, with no extra alias to configure. `open.provider` is the host's key for the credentials. For an OpenAI-compatible entry named `orcarouter` that is `openai-compatible-orcarouter`. A wrong key finds no credential and the route stays closed.
+
+Choice order for a request, from the tier its difficulty asks for upward (a trivial request looks in `flash`, then `mid`, then `top`):
+
+1. Scored subscriptions, ranked by the usual benchmark order and cost tie-break. In extraction, the cheapest scored subscription.
+2. An open model replaces that choice only when, on the first benchmark of the category where both were measured and whose unit has a known comparable scale (`pct`, or `fraction`), its score is at least `min_gap` points ahead of the best subscription (0.15 on a 0 to 1 scale), and by more than the two margins added. The open models considered are those from the starting tier up to the tier of the subscription. With no such comparison, the subscription stays. This covers extraction too, so it never pays for a price advantage.
+3. Subscriptions without scores, as a reserve.
+4. Scored open models, then open models without scores, only when no subscription can serve the request.
+
+Image, context window, cooldown, exclusions and the tier floor apply as before. A session whose model is not an allowed route is moved on its next request. A session on an open model stays only while rule 2 or 4 would still pick an open model. Failover uses the same rules and never reaches a route that policy excludes. Refusals and policy errors are not retried on another model.
+
+Models without scores are reserve-only with or without `route_policy`: a model with no benchmark is used only when no scored model fits, and never because it is cheaper.
+
+The policy stays off, and the router behaves as before, when `route_policy` has no subscription with a provider key or when the table has no `owner` data (a table from before this version).
+
+To turn it on without downtime:
+
+1. Let the weekly updater write a table with `owner` and `open` (or run it by hand). Plugin 0.5.1 ignores the new fields.
+2. Install plugin 0.6.0 with the config unchanged. The only change is the reserve rule.
+3. Add `subscriptions` alone. Config changes hot-reload. Check the decision logs: each automatic decision shows `route` and `provider`.
+4. Add `open` once the subscription path looks right. Confirm the provider key in the host configuration first.
+5. To go back, remove `route_policy` (hot reload) or reinstall the previous plugin file.
 
 ## Historical verification
 

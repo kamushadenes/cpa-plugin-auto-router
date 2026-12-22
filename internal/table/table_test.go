@@ -31,6 +31,30 @@ func TestLoadContextWindow(t *testing.T) {
 		t.Fatalf("omitted context window = %d, want 0 for unlimited", got)
 	}
 }
+func TestLoadReadsOwnerAndOpenAndIgnoresThePendingLedger(t *testing.T) {
+	p := t.TempDir() + "/models.yaml"
+	const contents = `benchmarks: {bench: {source: s, unit: pct}}
+models:
+  m: {tier: mid, owner: orcarouter, open: true}
+  plain: {tier: mid}
+pending:
+  gone: {status: excluded, reason: policy, since: "2026-12-22"}
+`
+	if err := os.WriteFile(p, []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tb, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := tb.Models["m"]; m.Owner != "orcarouter" || !m.Open {
+		t.Fatalf("%+v", m)
+	}
+	if m := tb.Models["plain"]; m.Owner != "" || m.Open {
+		t.Fatalf("a table from before routes existed must load with no owner: %+v", m)
+	}
+}
+
 func TestLoadAllowsZeroMargin(t *testing.T) {
 	p := t.TempDir() + "/models.yaml"
 	const contents = `benchmarks: {bench: {source: s, unit: pct}}

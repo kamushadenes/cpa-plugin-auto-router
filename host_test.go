@@ -32,14 +32,16 @@ type fakeHostCalls struct {
 	streamErrors     map[string]error
 	streamReads      map[string][]fakeStreamRead
 
-	executeModels []string
-	executeBodies [][]byte
-	streamModels  []string
-	streamBodies  [][]byte
-	hostCloses    []string
-	emits         []string
-	pluginCloses  chan rpcStreamCloseRequest
-	logs          []map[string]any
+	executeModels    []string
+	executeProviders []string
+	executeBodies    [][]byte
+	streamModels     []string
+	streamProviders  []string
+	streamBodies     [][]byte
+	hostCloses       []string
+	emits            []string
+	pluginCloses     chan rpcStreamCloseRequest
+	logs             []map[string]any
 }
 
 func newFakeHostCalls() *fakeHostCalls {
@@ -65,6 +67,7 @@ func (f *fakeHostCalls) call(method string, payload any) (json.RawMessage, error
 		}
 		model := stripThinkingSuffix(req.Model)
 		f.executeModels = append(f.executeModels, req.Model)
+		f.executeProviders = append(f.executeProviders, req.ForcedProvider)
 		f.executeBodies = append(f.executeBodies, req.Body)
 		if err := f.executeErrors[model]; err != nil {
 			return nil, err
@@ -82,6 +85,7 @@ func (f *fakeHostCalls) call(method string, payload any) (json.RawMessage, error
 		}
 		model := stripThinkingSuffix(req.Model)
 		f.streamModels = append(f.streamModels, req.Model)
+		f.streamProviders = append(f.streamProviders, req.ForcedProvider)
 		f.streamBodies = append(f.streamBodies, req.Body)
 		if err := f.streamErrors[model]; err != nil {
 			return nil, err

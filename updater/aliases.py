@@ -496,6 +496,93 @@ SCALE: Final[dict[str, str]] = _reverse(SCALE_MODELS)
 TBENCH: Final[dict[str, str]] = _reverse(TBENCH_MODELS)
 
 
+def canonical(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.lower())
+
+
+# Catalog models without curated aliases are matched by exact identity: a source label
+# must equal the catalog id once case and punctuation are ignored. A label may carry one
+# reasoning effort and a trailing release date, nothing else. A label that fits two
+# catalog ids, or a supplier that contradicts the id, never matches.
+VENDOR_HINTS: Final[tuple[tuple[str, str], ...]] = (("claude-", "anthropic"), ("gpt-", "openai"))
+_EFFORTS = r"xhigh|extra[- ]?high|max|high|medium|low"
+_EFFORT_PAREN = re.compile(rf"\s*\(\s*({_EFFORTS})\s*\)\s*$", re.IGNORECASE)
+_EFFORT_TAIL = re.compile(rf"[-_ ]({_EFFORTS})$", re.IGNORECASE)
+_DATE_TAIL = re.compile(r"-\d{8}$")
+DYNAMIC_SOURCES: Final[frozenset[str]] = frozenset({"openrouter", "epoch", "arena", "scale", "tbench"})
+
+
+def vendor_hint(model_id: str) -> str | None:
+    return next((vendor for prefix, vendor in VENDOR_HINTS if model_id.lower().startswith(prefix)), None)
+
+
+def _normal_effort(value: str) -> str:
+    value = value.lower()
+    return "xhigh" if value.startswith(("extra", "xhigh")) else value
+
+
+class Dynamic:
+    def __init__(self, owners: dict[str, str]):
+        self.owners = dict(owners)
+        by_canon: dict[str, list[str]] = {}
+        for model_id in self.owners:
+            by_canon.setdefault(canonical(model_id), []).append(model_id)
+        self._by_canon = {key: ids[0] for key, ids in by_canon.items() if len(ids) == 1}
+
+    def split(self, label: str) -> tuple[str, str | None] | None:
+        text = label.strip()
+        vendor = None
+        if "/" in text:
+            vendor, text = text.split("/", 1)
+            vendor = vendor.strip().lower()
+        text = _DATE_TAIL.sub("", text.strip())
+        options: list[tuple[str, str | None]] = [(text, None)]
+        for pattern in (_EFFORT_PAREN, _EFFORT_TAIL):
+            match = pattern.search(text)
+            if match is not None:
+                options.append((text[: match.start()], _normal_effort(match.group(1))))
+        hits = {
+            self._by_canon[canonical(base)]: effort
+            for base, effort in options
+            if canonical(base) in self._by_canon
+        }
+        if len(hits) != 1:
+            return None
+        model_id, effort = next(iter(hits.items()))
+        hint = vendor_hint(model_id)
+        if vendor and hint and vendor != hint:
+            return None
+        return model_id, effort
+
+    def match_dir(self, name: str, org: str) -> str | None:
+        model_id = self._by_canon.get(canonical(name))
+        hint = vendor_hint(model_id) if model_id else None
+        if model_id is None or (hint and org.lower() != hint):
+            return None
+        return model_id
+
+
+_dynamic: Dynamic | None = None
+
+
+def use_dynamic(owners: dict[str, str] | None) -> None:
+    """Set the catalog ids (id -> catalog owner) that have no curated aliases."""
+    global _dynamic
+    _dynamic = Dynamic(owners) if owners else None
+
+
+def dynamic_ids() -> dict[str, str]:
+    return dict(_dynamic.owners) if _dynamic else {}
+
+
+def dynamic_split(label: str) -> tuple[str, str | None] | None:
+    return _dynamic.split(label) if _dynamic else None
+
+
+def dynamic_match_dir(name: str, org: str) -> str | None:
+    return _dynamic.match_dir(name, org) if _dynamic else None
+
+
 def resolve(source: str, label: str) -> str | None:
     direct = {
         "openrouter": OPENROUTER,
@@ -505,14 +592,15 @@ def resolve(source: str, label: str) -> str | None:
         "scale": SCALE,
         "tbench": TBENCH,
     }
-    return direct.get(source, {}).get(label)
+    found = direct.get(source, {}).get(label)
+    if found is None and source in DYNAMIC_SOURCES:
+        hit = dynamic_split(label)
+        return hit[0] if hit else None
+    return found
 
-
-def _canonical(value: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", value.lower())
 
 def _arena_base(name: str) -> tuple[str, int] | None:
-    for model_id in sorted(ARENA_MODELS, key=lambda value: len(_canonical(value)), reverse=True):
+    for model_id in sorted(ARENA_MODELS, key=lambda value: len(canonical(value)), reverse=True):
         atoms = re.findall(r"[a-z0-9]+", model_id.lower())
         pattern = r"[\s._/-]*".join(map(re.escape, atoms))
         match = re.match(pattern + r"(?=$|[^a-z0-9])", name, re.IGNORECASE)
@@ -531,7 +619,11 @@ def resolve_arena(name: str) -> str | None:
         name,
         flags=re.IGNORECASE,
     )
-    return ARENA.get(base)
+    found = ARENA.get(base)
+    if found is None:
+        hit = dynamic_split(name)
+        return hit[0] if hit else None
+    return found
 
 
 def _arena_effort(value: str) -> str | None:
@@ -544,6 +636,9 @@ def _arena_effort(value: str) -> str | None:
 
 
 def arena_effort(name: str) -> str | None:
+    hit = dynamic_split(name)
+    if hit is not None:
+        return hit[1]
     match = _arena_base(name)
     if match is not None:
         return _arena_effort(name[match[1] :].lower())

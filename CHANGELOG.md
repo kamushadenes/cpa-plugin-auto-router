@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- Opt-in `route_policy` setting makes automatic routing prefer OpenAI and Anthropic subscriptions over every other route (#41).
+- An open model served by the configured OrcaRouter provider replaces a subscription only with a lead of 15 points or more (#41).
+- Automatic requests name the provider that serves the chosen route, so a shared paid route cannot answer for a subscription (#41).
+- Failover moves to the next eligible model when the forced provider has no credential for the chosen one (#41).
+- The weekly updater lists every chat model in the catalog and admits new ones without editing a file (#41).
+- Each catalog model the updater does not admit is recorded in the table with its reason and first-seen date (#41).
+- Models without a benchmark are admitted and serve only as a reserve when no scored model is usable (#41).
+- `claude-opus-5-6` and `gpt-6.3-astra` are routed at the top tier (#41).
+
+### Changed
+- Models without scores no longer win extraction, ties or normal routing on price (#41).
+- `table/tiers.yaml` lists excluded models in an `exclude` section, which also covers every `claude-fable-*` model (#41).
+
 ## [0.5.1] - 2026-12-14
 
 ### Fixed

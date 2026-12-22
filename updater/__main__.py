@@ -16,8 +16,10 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 import yaml
 
 try:
-    from . import merge, sources
+    from . import aliases, discover, merge, sources
 except ImportError:  # pragma: no cover - supports ``cd updater`` invocation
+    import aliases  # type: ignore
+    import discover  # type: ignore
     import merge  # type: ignore
     import sources  # type: ignore
 LOG = logging.getLogger("updater")
@@ -117,6 +119,26 @@ def _catalog_ids(payload: Any) -> set[str]:
     if not result:
         raise ValueError("catalog response contains no model ids")
     return result
+
+
+def _catalog_owners(payload: Any) -> dict[str, str]:
+    """Catalog id -> owned_by, the owner being the provider that lists the model."""
+    entries = payload.get("data", []) if isinstance(payload, dict) else payload
+    return {
+        entry["id"]: str(entry.get("owned_by") or "")
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    }
+
+
+def _load_excludes(path: str | os.PathLike[str]) -> dict[str, str]:
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    value = raw.get("exclude") if isinstance(raw, dict) else None
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("exclude must map a model id (or a prefix ending in *) to a reason")
+    return {str(model_id): str(reason) for model_id, reason in value.items()}
 
 
 def _load_tiers(path: str | os.PathLike[str]) -> dict[str, str]:
@@ -257,6 +279,20 @@ def _summary(
     )
 
 
+def _discovery_summary(
+    old: merge.Table | None, table: merge.Table, ledger: dict[str, dict[str, str]]
+) -> str:
+    admitted = sorted(set(table.models) - set(old.models if old else ()))
+    excluded: dict[str, int] = {}
+    waiting: dict[str, str] = {}
+    for model_id, item in ledger.items():
+        if item["status"] == "excluded":
+            excluded[item["reason"]] = excluded.get(item["reason"], 0) + 1
+        else:
+            waiting[model_id] = item["reason"]
+    return f"discovery admitted={admitted} excluded={excluded} pending={waiting}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m updater")
     parser.add_argument("--catalog", required=True)
@@ -288,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
         sources.UNMAPPED_COUNT = 0
     try:
         tiers = _load_tiers(args.tiers)
+        excludes = _load_excludes(args.tiers)
         old_path = Path(args.out)
         old = merge.load(old_path) if old_path.exists() else None
     except (OSError, merge.ValidationError, ValueError) as exc:
@@ -304,22 +341,31 @@ def main(argv: list[str] | None = None) -> int:
         LOG.error("unknown source(s): %s", ", ".join(sorted(unknown)))
         return 1
 
-    openrouter_key = _read_secret(args.openrouter_key_env, None)
-    rows, coverage, _failures = _source_rows(selected, catalog_ids, openrouter_key)
+    owners = _catalog_owners(catalog_payload)
+    settled = discover.plan(owners, excludes)
+    aliases.use_dynamic(settled.dynamic())
     try:
-        caps = sources.modelsdev(fetch, catalog_ids)
-    except Exception as exc:
-        LOG.warning("source failed: modelsdev: %s", exc)
-        caps = {}
+        openrouter_key = _read_secret(args.openrouter_key_env, None)
+        rows, coverage, _failures = _source_rows(selected, catalog_ids, openrouter_key)
+        try:
+            caps, issues = sources.modelsdev_report(fetch, catalog_ids)
+        except Exception as exc:
+            LOG.warning("source failed: modelsdev: %s", exc)
+            caps, issues = {}, {}
+    finally:
+        aliases.use_dynamic(None)
 
     try:
-        table = merge.merge(old, rows, catalog_ids, tiers, caps)
+        admitted_tiers, ledger = discover.finish(settled, tiers, caps, issues, old)
+        table = merge.merge(old, rows, catalog_ids, admitted_tiers, caps, owners=owners)
+        discover.reconcile(table, catalog_ids, ledger, old.pending if old else {})
         merge.write_atomic(args.out, table)
     except (merge.ValidationError, OSError, ValueError) as exc:
         LOG.error("table validation/publication failed: %s", exc)
         return 1
 
-    LOG.info("%s", _summary(old, table, rows, coverage, catalog_ids, tiers))
+    LOG.info("%s", _summary(old, table, rows, coverage, catalog_ids, admitted_tiers))
+    LOG.info("%s", _discovery_summary(old, table, table.pending))
     return 0
 
 

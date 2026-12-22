@@ -112,6 +112,9 @@ type Input struct {
 	EstTokens  int
 	Available  func(model string) bool
 	Exclude    func(model string) bool
+	// Policy, when set, restricts choices to subscription routes and large-lead open
+	// routes. Nil keeps every tiered model eligible.
+	Policy *Policy
 }
 
 type Choice struct {
@@ -119,6 +122,9 @@ type Choice struct {
 	Score                            float64
 	Reason                           string
 	ContextFiltered                  bool
+	// Route and Provider are set under a Policy: the kind of route and the host
+	// provider the request must be forced to.
+	Route, Provider string
 }
 
 // scoreAt returns the score usable at effort: exact or closest below; an empty
@@ -181,59 +187,6 @@ func Choose(in Input) (Choice, error) {
 		return Choice{}, errors.New("unknown difficulty")
 	}
 	return chooseAtOrAbove(in, tier, thinking)
-}
-
-func chooseAtOrAbove(in Input, startTier, thinking string) (Choice, error) {
-	tier := startTier
-	reason := "ranked"
-	contextFiltered := false
-	overflowModel := ""
-	overflowWindow := 0
-	for {
-		all := candidates(in, tier)
-		for _, id := range all {
-			window := in.Table.Models[id].ContextWindow
-			if window > overflowWindow || (window == overflowWindow && window > 0 && (overflowModel == "" || id < overflowModel)) {
-				overflowModel, overflowWindow = id, window
-			}
-		}
-		fitting, filtered := filterContextCandidates(in, all)
-		contextFiltered = contextFiltered || filtered
-		if len(fitting) > 0 {
-			if in.Category == "extraction" {
-				return Choice{Model: cheapest(in.Table, fitting), Tier: tier, Thinking: thinking, Reason: fallbackReason(reason), ContextFiltered: contextFiltered}, nil
-			}
-			for _, benchmark := range BenchmarksFor(in.Category) {
-				ranked := make([]scored, 0, len(fitting))
-				for _, id := range fitting {
-					model := in.Table.Models[id]
-					score, ok := scoreAt(model.Scores[benchmark], thinking)
-					if !ok {
-						continue
-					}
-					ranked = append(ranked, scored{id: id, score: score, cost: model.Cost.Input + model.Cost.Output})
-				}
-				if len(ranked) == 0 {
-					continue
-				}
-				winner := bestScored(ranked)
-				return Choice{Model: winner.id, Tier: tier, Thinking: thinking, Benchmark: benchmark, Score: winner.score.Value, Reason: reason, ContextFiltered: contextFiltered}, nil
-			}
-			return Choice{Model: cheapest(in.Table, fitting), Tier: tier, Thinking: thinking, Reason: fallbackReason(reason), ContextFiltered: contextFiltered}, nil
-		}
-
-		next, ok := tierUp[tier]
-		if !ok {
-			if contextFiltered {
-				if overflowModel != "" {
-					return Choice{Model: overflowModel, Tier: in.Table.Models[overflowModel].Tier, Thinking: thinking, Reason: "context_overflow_risk", ContextFiltered: true}, nil
-				}
-			}
-			return Choice{}, errors.New("no candidate in any tier")
-		}
-		tier = next
-		reason = "tier-raised"
-	}
 }
 
 func filterContextCandidates(in Input, ids []string) ([]string, bool) {
@@ -304,10 +257,10 @@ func cheapest(tb *table.Table, ids []string) string {
 	return best
 }
 
-func candidates(in Input, tier string) []string {
+func candidates(in Input, tier string, accept func(table.Model) bool) []string {
 	out := make([]string, 0)
 	for id, model := range in.Table.Models {
-		if model.Tier != tier {
+		if model.Tier != tier || (accept != nil && !accept(model)) {
 			continue
 		}
 		if in.HasImage && !model.Vision {
@@ -361,7 +314,7 @@ func Next(in Input, prev State, jevOK bool) (Decision, error) {
 		return Decision{Choice: choice, Reason: reason, State: state}
 	}
 	keep := func(reason string) Decision {
-		choice := Choice{Model: prev.Model, Tier: prevTier, Thinking: prevThinking}
+		choice := in.stamp(Choice{Model: prev.Model, Tier: prevTier, Thinking: prevThinking})
 		state := prev
 		state.Tier = prevTier
 		state.Thinking = prevThinking
@@ -373,6 +326,9 @@ func Next(in Input, prev State, jevOK bool) (Decision, error) {
 	if hasPrev && in.Table != nil {
 		model, present := in.Table.Models[prev.Model]
 		modelGone = !present || (in.Exclude != nil && in.Exclude(prev.Model)) || (in.HasImage && !model.Vision)
+		if !modelGone && in.Policy != nil {
+			modelGone = !in.policyKeeps(model, prevTier, prevThinking)
+		}
 		contextGone = present && !contextFits(in.EstTokens, model.ContextWindow)
 	}
 	if hasPrev && (modelGone || contextGone || (in.Available != nil && !in.Available(prev.Model))) {
