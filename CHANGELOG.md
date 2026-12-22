@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The weekly updater unit template publishes the table to the current cliproxy LXC (`root@10.9.60.139`), not the retired host (#45).
+- Production docs and Makefile now target the cliproxy LXC at `root@10.9.60.139` (#44).
 
 ## [0.6.0] - 2026-12-22
 
