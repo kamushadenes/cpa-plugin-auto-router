@@ -146,11 +146,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--plugin", default="bin/auto-router.so")
     parser.add_argument("--source-format", default="openai", choices=sorted(WIRE_FORMATS))
-    parser.add_argument("--case", default="refusal-en", choices=["refusal-en", "refusal-pt", "answer", "tool-call", "structured"])
+    parser.add_argument("--case", default="refusal-en", choices=["refusal-en", "refusal-pt", "answer", "tool-call", "structured", "model-not-found"])
     parser.add_argument("--prose-refusal", default="true", choices=["true", "false"])
     parser.add_argument("--alias", default="guarded-alias")
     parser.add_argument("--primary", default="primary-model")
     parser.add_argument("--fallback", default="fallback-model")
+    parser.add_argument("--third-fallback", default="asteras/canopus")
     parser.add_argument("--fake-jev-noul", type=float, default=0.97,
                         help="answer of the local fake Jev; ignored with --jev-base-url")
     parser.add_argument("--jev-base-url", default="", help="real Jev endpoint; the fake is used when empty")
@@ -162,7 +163,7 @@ def main():
     args = parser.parse_args()
 
     shape = WIRE_FORMATS[args.source_format]
-    primary, fallback = primary_body(args.case, shape), fallback_body(shape)
+    primary, fallback = ("", fallback_body(shape)) if args.case == "model-not-found" else (primary_body(args.case, shape), fallback_body(shape))
     original = request_body(shape).encode()
     key_env = args.jev_api_key_env
     if args.jev_base_url:
@@ -192,9 +193,13 @@ def main():
         payload = json.loads(ctypes.string_at(request, length)) if length else {}
         name = method.decode()
         if name == "host.model.execute":
-            body = primary if payload["model"] == args.primary else fallback
-            executed.append({"model": payload["model"], "entry_protocol": payload.get("entry_protocol"),
+            model = payload["model"]
+            executed.append({"model": model, "entry_protocol": payload.get("entry_protocol"),
                              "body_unchanged": base64.b64decode(payload["body"]) == original})
+            if args.case == "model-not-found" and model in (args.primary, args.fallback):
+                write(buffer, json.dumps({"ok": False, "error": {"code": "host_call_failed", "message": json.dumps({"error": {"message": f"unknown provider for model {model}", "type": "invalid_request_error", "code": "model_not_found", "param": "model"}})}}).encode())
+                return 0
+            body = primary if model == args.primary else fallback
             result = {"status_code": 200, "headers": {}, "body": base64.b64encode(body.encode()).decode()}
         elif name == "host.log":
             logs.append(payload.get("message"))
@@ -220,10 +225,15 @@ def main():
         plugin.call(method.encode(), (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw), len(raw), ctypes.byref(out))
         return json.loads(ctypes.string_at(out.ptr, out.len))
 
+    if args.case == "model-not-found":
+        alias_config = (f"technical_failover:\n  - alias: {args.alias}\n    primary: {args.primary}\n"
+                        f"    fallback: [{args.fallback}, {args.third_fallback}]\n")
+    else:
+        alias_config = (f"refusal_fallback:\n  - alias: {args.alias}\n    primary: {args.primary}\n"
+                        f"    fallback: {args.fallback}\n    prose_refusal: {args.prose_refusal}\n")
     config = (f"enabled: true\njev_api_key_env: {key_env}\njev_base_url: {jev_base_url}\n"
               f"jev_endpoint_path: {jev_path}\njev_model: {args.jev_model}\njev_timeout_ms: {args.jev_timeout_ms}\n"
-              f"table_path: /nonexistent/models.yaml\nrefusal_fallback:\n  - alias: {args.alias}\n"
-              f"    primary: {args.primary}\n    fallback: {args.fallback}\n    prose_refusal: {args.prose_refusal}\n")
+              f"table_path: /nonexistent/models.yaml\n{alias_config}")
     registration = call("plugin.register", {"config_yaml": base64.b64encode(config.encode()).decode()})
     metadata = registration.get("result", {}).get("metadata", {})
 
@@ -234,6 +244,9 @@ def main():
         sys.exit(1)
     result = response["result"]
     payload = base64.b64decode(result["Payload"]).decode()
+    if args.case == "model-not-found" and ([entry["model"] for entry in executed] != [args.primary, args.fallback, args.third_fallback] or payload != fallback):
+        print(json.dumps({"error": "model-not-found failover did not reach the third model", "host_executions": executed}, indent=2), file=sys.stderr)
+        sys.exit(1)
     print(json.dumps({
         "plugin_version": metadata.get("version") or metadata.get("Version"),
         "source_format": args.source_format,

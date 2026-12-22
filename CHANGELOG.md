@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Technical failover stops when an error includes response output (#49).
+- The performance alias now falls through models absent from a provider catalog (#48).
+- Catalog failover needs a clean missing-model error: any conflicting code, raised flag, status, or output stops it (#48).
 - The weekly updater unit template publishes the table to the current cliproxy LXC (`root@10.9.60.139`), not the retired host (#45).
 - Production docs and Makefile now target the cliproxy LXC at `root@10.9.60.139` (#44).
 
