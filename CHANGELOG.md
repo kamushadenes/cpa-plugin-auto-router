@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
 ### Added
 - Opt-in `prose_refusal` on technical failover aliases moves to the next model on a Jev-confirmed refusal, streaming included (#50).
 - Streamed `prose_refusal` answers hold at most 4 KiB of text before reaching the client (#50).
@@ -14,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Technical failover aliases move to the next model when an answer ends in a `content_filter` refusal (#50).
+
+## [0.6.1] - 2026-12-22
 
 ### Fixed
 - Technical failover stops when an error includes response output (#49).

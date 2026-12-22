@@ -89,6 +89,22 @@ ssh root@10.9.60.139 'journalctl -u cliproxyapi --since "10 min ago" --no-pager 
 # Rollback: remove route_policy (hot reload) or install the previous plugin file as in Deploy.
 ```
 
+## Enabling prose refusal on a technical failover alias
+
+Needs plugin `0.7.0` or later, deployed as above and reviewed. Unlike a guarded alias, a technical alias also checks streamed answers: the plugin holds up to 256 bytes of visible text waiting for refusal phrasing, then holds the rest until the stream ends or 4 KiB is held, and asks Jev once. A confirmed refusal moves to the next model in the chain; anything else streams the held answer unchanged.
+
+```bash
+# 1. In /opt/cliproxy/config.yaml on the LXC, add `prose_refusal: true` to the alias entry under
+#    plugins.configs.auto-router.technical_failover. The config change hot-reloads; no restart.
+#    It reuses the same Jev settings as the guarded alias (jev_base_url, jev_endpoint_path,
+#    jev_model, jev_api_key_env, jev_timeout_ms): no new endpoint or secret.
+# 2. Verify: switches log reason "prose-refusal" and the X-Auto-Router header carries
+#    "technical-failover;failed_from=[...]"; a Jev failure logs "prose_refusal_unconfirmed" and
+#    keeps the answer. The dashboard's Guarded section now lists these aliases with their chain.
+ssh root@10.9.60.139 'journalctl -u cliproxyapi --since "1 hour ago" --no-pager | grep -E "prose-refusal|prose_refusal_unconfirmed"'
+# Rollback: remove the key or set `prose_refusal: false` (hot-reload).
+```
+
 ## Enabling prose refusal on a guarded alias
 
 Needs plugin `0.2.3` or later, deployed as above and reviewed. `prose_refusal` only acts on non-streaming requests, so first confirm that the consumer sends `stream: false` for the alias; streaming requests keep the structured-only guard.
