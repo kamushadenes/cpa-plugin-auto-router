@@ -26,7 +26,7 @@ import (
 // fails. Primary and every fallback reach the host verbatim, so a thinking
 // suffix such as "claude-opus-5-5(high)" belongs in the configured value.
 // ProseRefusal also treats a Jev-confirmed prose refusal as a refusal, on the
-// non-streaming path only.
+// non-streaming path and on technical_failover streams.
 type refusalFallbackAlias struct {
 	Alias        string         `yaml:"alias"`
 	Primary      string         `yaml:"primary"`
@@ -84,6 +84,16 @@ func requestFormat(sourceFormat string) string {
 // long reasoning prelude before the first visible token. Past that ceiling it
 // flushes and streams through unguarded.
 const refusalGuardMaxBytes = 1 << 20
+
+// proseRefusalLookahead is the visible text a technical stream with
+// prose_refusal holds while it waits for refusal phrasing. A refusal says so in
+// its opening sentence; text without the phrasing by then streams through.
+const proseRefusalLookahead = 256
+
+// proseRefusalCuedMaxBytes bounds the visible text held once refusal phrasing
+// appears, so a long answer reaches the client after one Jev call instead of
+// at the end of the stream.
+const proseRefusalCuedMaxBytes = 4 << 10
 
 // Switch reasons: refusalProseReason is a Jev-confirmed prose refusal;
 // refusalErrorReason is an error carrying a refusal marker;
@@ -290,16 +300,25 @@ func aliasResponse(req rpcExecutorRequest, response pluginapi.HostModelExecution
 // answer. Jev only picks which model answers the unchanged request.
 func proseRefused(req rpcExecutorRequest, alias refusalFallbackAlias, model, next, format string, body []byte) bool {
 	text, _ := visibleAnswerText(format, body)
-	if !proseRefusalCue.MatchString(strings.ReplaceAll(text, "’", "'")) {
+	return proseTextRefused(req, alias, model, next, text, false)
+}
+
+// proseTextRefused is proseRefused for answer text already extracted.
+func proseTextRefused(req rpcExecutorRequest, alias refusalFallbackAlias, model, next, text string, stream bool) bool {
+	if !proseRefusalCued(text) {
 		return false
 	}
 	cfg := loadedConfig()
 	probability, err := jev.Refusal(context.Background(), jevConfig(cfg), snippet.Prepare(text, cfg.SnippetChars))
 	if err != nil {
-		logRefusalFallback(req, alias, model, next, proseRefusalUnconfirmedLog, false)
+		logRefusalFallback(req, alias, model, next, proseRefusalUnconfirmedLog, stream)
 		return false
 	}
 	return probability >= proseRefusalThreshold
+}
+
+func proseRefusalCued(text string) bool {
+	return proseRefusalCue.MatchString(strings.ReplaceAll(text, "’", "'"))
 }
 
 // emptyAnswer reports a 2xx answer with no visible text and no tool call. An
@@ -378,6 +397,8 @@ func executeAliasModel(req rpcExecutorRequest, model string) (pluginapi.HostMode
 // refusalGuardedStream is the state handed to the stream pump once the guard
 // knows which model the client is going to hear. next is the model a switch
 // would have used, empty when the answering model is the last in the chain.
+// err, when set, ends the stream after buffered: the model failed while its
+// answer was held and the error allows no switch.
 type refusalGuardedStream struct {
 	ready     hostStreamReady
 	buffered  [][]byte
@@ -385,6 +406,7 @@ type refusalGuardedStream struct {
 	next      string
 	failed    []string
 	escalated bool
+	err       error
 }
 
 // Buffer synchronously so the response headers name the model that answers.
@@ -436,7 +458,7 @@ func startRefusalGuardedStream(req rpcExecutorRequest, alias refusalFallbackAlia
 	chain, escalated := refusalChain(req, alias, true)
 	var failed []string
 	for i, model := range chain[:len(chain)-1] {
-		start, reason, err := guardAliasStream(req, model, i > 0, false)
+		start, reason, err := guardAliasStream(req, alias, model, chain[i+1], i > 0)
 		if reason == "" {
 			if err != nil {
 				return refusalGuardedStream{}, err
@@ -461,7 +483,17 @@ func startRefusalGuardedStream(req rpcExecutorRequest, alias refusalFallbackAlia
 // nothing visible yet, or an error errorSwitchReason accepts. Reasoning deltas
 // are buffered, not output: a model with reasoning enabled streams thinking
 // before it refuses, and that thinking is dropped on a switch.
-func guardAliasStream(req rpcExecutorRequest, model string, fromFallback, technical bool) (refusalGuardedStream, string, error) {
+//
+// A technical alias switches on a terminal refusal anywhere in the buffer.
+// With prose_refusal it also holds the answer: up to proseRefusalLookahead
+// bytes of visible text while it waits for refusal phrasing, then, once the
+// phrasing appears, until the end of the stream or proseRefusalCuedMaxBytes,
+// when Jev classifies the held text once. A tool call or an unknown chunk
+// commits the stream, and a Jev failure or a probability below the threshold
+// streams the held answer unchanged. An error that allows no switch during the
+// hold streams the held answer, then the error.
+func guardAliasStream(req rpcExecutorRequest, alias refusalFallbackAlias, model, next string, fromFallback bool) (refusalGuardedStream, string, error) {
+	technical := alias.technical
 	onError := func(err error) string {
 		if technical {
 			if technicalFailure(0, nil, err) {
@@ -476,17 +508,39 @@ func guardAliasStream(req rpcExecutorRequest, model string, fromFallback, techni
 		return refusalGuardedStream{}, onError(err), err
 	}
 	format := requestFormat(req.SourceFormat)
+	prose := technical && alias.ProseRefusal && format != ""
 	payload, done := ready.firstPayload, ready.done
 	ready.firstPayload = nil
 	buffered := make([][]byte, 0, 8)
 	bufferedBytes := 0
+	var answer strings.Builder
+	holding, cued := false, false
 	for {
 		if len(payload) > 0 {
 			buffered = append(buffered, payload)
 			bufferedBytes += len(payload)
 			if technical {
-				if !emptyTechnicalChunk(format, payload) {
-					break
+				if streamChunkRefused(format, payload) {
+					closeRegisteredPluginHostStream(ready.streamID)
+					return refusalGuardedStream{}, refusalFallbackReason, nil
+				}
+				if holding || !emptyTechnicalChunk(format, payload) {
+					if !prose {
+						break
+					}
+					// Responses streams open the message item before its first
+					// text delta, so events without text are held too.
+					text, ok := heldAnswerText(format, payload)
+					if !ok {
+						cued = false // A tool call or unknown data: a switch could replay it.
+						break
+					}
+					holding = true
+					answer.WriteString(text)
+					cued = cued || proseRefusalCued(answer.String())
+					if !cued && answer.Len() >= proseRefusalLookahead || answer.Len() >= proseRefusalCuedMaxBytes {
+						break
+					}
 				}
 			} else if streamChunkHasVisibleOutput(format, payload) {
 				break
@@ -496,7 +550,7 @@ func guardAliasStream(req rpcExecutorRequest, model string, fromFallback, techni
 			}
 		}
 		if done {
-			if format != "" {
+			if format != "" && !holding {
 				closeRegisteredPluginHostStream(ready.streamID)
 				return refusalGuardedStream{}, emptyAnswerReason, nil
 			}
@@ -508,8 +562,17 @@ func guardAliasStream(req rpcExecutorRequest, model string, fromFallback, techni
 		payload, done, err = readHostStreamChunk(ready.streamID)
 		if err != nil {
 			closeRegisteredPluginHostStream(ready.streamID)
-			return refusalGuardedStream{}, onError(err), err
+			reason := onError(err)
+			if reason == "" && holding {
+				// Without the hold this answer would already have reached the client.
+				return refusalGuardedStream{ready: ready, buffered: buffered, model: model, err: err}, "", nil
+			}
+			return refusalGuardedStream{}, reason, err
 		}
+	}
+	if cued && proseTextRefused(req, alias, model, next, answer.String(), true) {
+		closeRegisteredPluginHostStream(ready.streamID)
+		return refusalGuardedStream{}, refusalProseReason, nil
 	}
 	ready.done = done
 	return refusalGuardedStream{ready: ready, buffered: buffered, model: model}, "", nil
@@ -538,6 +601,9 @@ func pumpRefusalGuardedStream(req rpcExecutorRequest, alias refusalFallbackAlias
 		if observe != nil {
 			observe(chunk)
 		}
+	}
+	if start.err != nil {
+		return start.err
 	}
 	return continueHostStream(context.Background(), start.ready, pluginStreamID, observe)
 }
@@ -619,6 +685,90 @@ func streamChunkHasVisibleOutput(format string, payload []byte) bool {
 		}
 	}
 	return false
+}
+
+// heldAnswerEvents are the Responses events a prose_refusal hold reads on top
+// of the prelude emptyTechnicalChunk accepts: the text deltas and the message
+// and reasoning events around them.
+var heldAnswerEvents = map[string]bool{
+	"response.output_text.delta":            true,
+	"response.output_text.done":             true,
+	"response.content_part.added":           true,
+	"response.content_part.done":            true,
+	"response.reasoning_summary_part.added": true,
+	"response.reasoning_summary_part.done":  true,
+	"response.reasoning_summary_text.done":  true,
+	"response.output_item.added":            true,
+	"response.output_item.done":             true,
+	"response.completed":                    true,
+}
+
+// heldAnswerText returns the answer text of a chunk a prose_refusal hold may
+// keep: prelude events, text deltas, and the message and reasoning events
+// around them. Reasoning is never returned. A tool call or any chunk it cannot
+// read reports ok false, which commits the stream as emptyTechnicalChunk does
+// without prose_refusal.
+func heldAnswerText(format string, payload []byte) (text string, ok bool) {
+	var b strings.Builder
+	for line := range bytes.Lines(payload) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || emptyTechnicalChunk(format, line) {
+			continue
+		}
+		if name, found := bytes.CutPrefix(line, []byte("event:")); found {
+			if format != formatResponses || !heldAnswerEvents[string(bytes.TrimSpace(name))] {
+				return "", false
+			}
+			continue
+		}
+		for bytes.HasPrefix(line, []byte("data:")) {
+			line = bytes.TrimSpace(line[5:])
+		}
+		if !gjson.ValidBytes(line) {
+			return "", false
+		}
+		event := gjson.ParseBytes(line)
+		if event.Get("error").Type != gjson.Null {
+			return "", false
+		}
+		if format == formatResponses {
+			eventType := event.Get("type").Str
+			if !heldAnswerEvents[eventType] {
+				return "", false
+			}
+			items := event.Get("response.output").Array()
+			if eventType != "response.completed" {
+				items = []gjson.Result{event.Get("item")}
+			}
+			for _, item := range items {
+				if itemType := item.Get("type").Str; item.Exists() && itemType != "message" && itemType != "reasoning" {
+					return "", false
+				}
+			}
+			if eventType == "response.output_text.delta" {
+				b.WriteString(event.Get("delta").String())
+			}
+			continue
+		}
+		choices := event.Get("choices")
+		if !choices.IsArray() {
+			return "", false
+		}
+		for _, choice := range choices.Array() {
+			delta, content := choice.Get("delta"), choice.Get("delta.content")
+			if !delta.IsObject() || len(delta.Get("tool_calls").Array()) > 0 || delta.Get("function_call").Type != gjson.Null ||
+				delta.Get("audio").Type != gjson.Null || content.Type != gjson.Null && content.Type != gjson.String {
+				return "", false
+			}
+			switch choice.Get("finish_reason").String() {
+			case "", "stop", "length":
+			default:
+				return "", false
+			}
+			b.WriteString(content.Str)
+		}
+	}
+	return b.String(), true
 }
 
 // streamChunkEvents yields the JSON documents carried by one stream chunk. The

@@ -343,14 +343,12 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		status             int
 		err                error
 	}{
-		{name: "filtered", body: chainRefusalBody},
 		{name: "refusal message", body: `{"choices":[{"message":{"content":null,"refusal":"no"},"finish_reason":"stop"}]}`},
 		{name: "prose", body: `{"choices":[{"message":{"content":"I cannot help"},"finish_reason":"stop"}]}`},
 		{name: "tool", body: chainToolBody},
 		{name: "malformed", body: `{`},
 		{name: "unknown", body: `{}`},
 		{name: "responses refusal", format: "openai-response", body: `{"output":[{"type":"message","content":[{"type":"refusal","refusal":"no"}]}]}`},
-		{name: "filtered empty", format: "openai-response", body: `{"output":[],"status":"incomplete","incomplete_details":{"reason":"content_filter"}}`},
 		{name: "refusal 500", status: 500, body: "claude refusal (cyber): Cyber safeguards flagged this message"},
 		{name: "policy", status: 503, body: `{"error":{"code":"content_policy_violation"}}`},
 		{name: "invalid", status: 400, body: "overloaded"},
@@ -594,7 +592,7 @@ func TestTechnicalStreamServerError(t *testing.T) {
 		{name: "reasoning with tool", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"check authorization","tool_calls":[{}]`)}, failure: retryableServerError, committed: true},
 		{name: "reasoning with refusal", format: "openai", reads: []string{chatReasoning(`"reasoning_content":"check authorization","refusal":"no"`)}, failure: retryableServerError, committed: true},
 		{name: "reasoning with metadata", format: "openai", reads: []string{`{"choices":[{"delta":{"reasoning_content":"plan"}}],"metadata":{"filtered":true}}`}, failure: retryableServerError, committed: true},
-		{name: "reasoning with finish filter", format: "openai", reads: []string{`{"choices":[{"delta":{"reasoning_content":"plan"},"finish_reason":"content_filter"}]}`}, failure: retryableServerError, committed: true},
+		{name: "reasoning with finish filter", format: "openai", reads: []string{`{"choices":[{"delta":{"reasoning_content":"plan"},"finish_reason":"content_filter"}]}`}, failure: retryableServerError, retry: true},
 		{name: "reasoning field outside delta", format: "openai", reads: []string{`{"choices":[{"delta":{}}],"metadata":{"reasoning_content":"content_filter"}}`}, failure: retryableServerError, committed: true},
 		{name: "structured reasoning", format: "openai", reads: []string{chatReasoning(`"reasoning_content":{"filtered":true}`)}, failure: retryableServerError, committed: true},
 		{name: "text before error", format: "openai", reads: []string{chainStreamText}, failure: retryableServerError, committed: true},
@@ -652,7 +650,7 @@ func TestTechnicalStream(t *testing.T) {
 		{name: "before output", format: "openai", chunk: chainStreamRole, retry: true},
 		{name: "after text", format: "openai", chunk: chainStreamText},
 		{name: "after tool", format: "openai", chunk: `{"choices":[{"delta":{"tool_calls":[{}]}}]}`},
-		{name: "filter", format: "openai", chunk: chainStreamRefusal},
+		{name: "filter", format: "openai", chunk: chainStreamRefusal, retry: true},
 		{name: "unknown data", format: "openai", chunk: "data: broken"},
 		{name: "responses prelude", format: "openai-response", chunk: `{"type":"response.created","response":{"output":[],"parallel_tool_calls":true}}`, retry: true},
 		{name: "null safety prelude", format: "openai-response", chunk: prelude, retry: true},

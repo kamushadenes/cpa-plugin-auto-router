@@ -317,12 +317,13 @@ func (s *statsStore) snapshot(days int, now time.Time, cfg pluginConfig) statsSn
 	return snap
 }
 
-// guardedSnapshot covers every configured alias plus any alias still present
-// in the window after it was removed from config.
+// guardedSnapshot covers every configured refusal fallback and technical
+// failover alias plus any alias still present in the window after it was
+// removed from config.
 func (s *statsStore) guardedSnapshot(keys []string, step, buckets int, cfg pluginConfig) []guardedAlias {
 	chains := map[string][]string{}
 	order := []string{}
-	for _, a := range cfg.RefusalFallback {
+	for _, a := range slices.Concat(cfg.RefusalFallback, cfg.TechnicalFailover) {
 		chains[a.Alias] = aliasChain(a)
 		order = append(order, a.Alias)
 	}

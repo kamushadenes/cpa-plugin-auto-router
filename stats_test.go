@@ -168,6 +168,25 @@ func TestGuardedPairingByTraceID(t *testing.T) {
 	}
 }
 
+// A technical failover alias records switches but never tags calls; the
+// dashboard still needs its configured chain, or it reads a null chain.
+func TestGuardedSnapshotTechnicalAlias(t *testing.T) {
+	s := newStatsStore()
+	cfg := guardedCfg()
+	cfg.TechnicalFailover = []refusalFallbackAlias{{Alias: "performance", Primary: "gpt-6.3-astra", Fallback: fallbackModels{"claude-opus-5-5"}, technical: true}}
+	s.recordSwitch(statsNow, "performance", "gpt-6.3-astra", "claude-opus-5-5", refusalFallbackReason)
+	s.recordSwitch(statsNow, "performance", "gpt-6.3-astra", "claude-opus-5-5", refusalAfterOutputLog)
+
+	snap := s.snapshot(7, statsNow, cfg)
+	if len(snap.Guarded) != 2 || snap.Guarded[1].Alias != "performance" {
+		t.Fatalf("guarded = %+v", snap.Guarded)
+	}
+	g := snap.Guarded[1]
+	if strings.Join(g.Chain, ",") != "gpt-6.3-astra,claude-opus-5-5" || len(g.Calls) != 2 || len(g.Edges) != 1 || g.Edges[0] != 1 || g.AfterOutput != 1 {
+		t.Fatalf("performance = %+v", g)
+	}
+}
+
 // openai-compatibility providers report the bare name in Model ("canopus")
 // and the provider-prefixed config name in Alias ("asteras/canopus"); the
 // guarded chain is keyed by the config name.

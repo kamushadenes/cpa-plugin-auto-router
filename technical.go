@@ -59,8 +59,18 @@ func executeTechnical(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byt
 			}
 			return errorEnvelope("executor_error", err.Error()), nil
 		}
-		if i < len(chain)-1 && resp.StatusCode >= 200 && resp.StatusCode < 300 && emptyTechnicalAnswer(format, resp.Body) {
-			continue
+		if i < len(chain)-1 && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if refusedResponse(format, resp.Body) {
+				logRefusalFallback(req, alias, model, chain[i+1], refusalFallbackReason, false)
+				continue
+			}
+			if emptyTechnicalAnswer(format, resp.Body) {
+				continue
+			}
+			if alias.ProseRefusal && proseRefused(req, alias, model, chain[i+1], format, resp.Body) {
+				logRefusalFallback(req, alias, model, chain[i+1], refusalProseReason, false)
+				continue
+			}
 		}
 		return aliasResponse(req, resp, technicalHeader(model, chain[:i]))
 	}
@@ -69,10 +79,13 @@ func executeTechnical(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byt
 func startTechnicalStream(req rpcExecutorRequest, alias refusalFallbackAlias) (refusalGuardedStream, error) {
 	chain := append([]string{alias.Primary}, alias.Fallback...)
 	for i, model := range chain[:len(chain)-1] {
-		start, reason, err := guardAliasStream(req, model, false, true)
+		start, reason, err := guardAliasStream(req, alias, model, chain[i+1], false)
 		if reason == "" {
-			start.failed = chain[:i]
+			start.next, start.failed = chain[i+1], chain[:i]
 			return start, err
+		}
+		if reason == refusalFallbackReason || reason == refusalProseReason {
+			logRefusalFallback(req, alias, model, chain[i+1], reason, true)
 		}
 	}
 	last := chain[len(chain)-1]
