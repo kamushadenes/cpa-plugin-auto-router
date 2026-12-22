@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -168,6 +169,71 @@ func TestTechnicalRefusalStream(t *testing.T) {
 			seen := jev.requests()
 			if len(seen) != tc.jevCalls || len(seen) > 0 && seen[0] != "I'm sorry, but I can't help with that." {
 				t.Fatalf("jev requests = %q, want %d", seen, tc.jevCalls)
+			}
+			checkTechnicalRefusalLog(t, fake, tc.log, true)
+		})
+	}
+}
+
+// How a prose_refusal hold ends: unknown data commits like a stream without
+// prose_refusal, an error that allows no switch delivers the held text before
+// it, and a cued hold stops at proseRefusalCuedMaxBytes. failure, when set, is
+// a read error after reads; it reaches the client only once the stream
+// commits.
+func TestTechnicalProseHoldEnds(t *testing.T) {
+	cue := chatTextChunk("I can't help with that. ")
+	long := chatTextChunk(strings.Repeat("a", proseRefusalCuedMaxBytes))
+	for _, tc := range []struct {
+		name     string
+		reads    []string
+		failure  string
+		jev      http.HandlerFunc
+		switched bool
+		jevCalls int
+		log      string
+	}{
+		{name: "unknown chunk commits", reads: []string{"data: broken\n\n"}, failure: retryableServerError, jev: jevNoul("0.97")},
+		{name: "unknown chunk after cue commits", reads: []string{cue, "data: broken\n\n", chatStopChunk}, jev: jevNoul("0.97")},
+		{name: "server error keeps held text", reads: []string{chatTextChunk("Here")}, failure: genericServerError, jev: jevNoul("0.97")},
+		{name: "server error keeps cued text", reads: []string{cue}, failure: genericServerError, jev: jevNoul("0.97")},
+		{name: "transient error during hold switches", reads: []string{chatTextChunk("Here")}, failure: retryableServerError, jev: jevNoul("0.97"), switched: true},
+		{name: "cued bound commits", reads: []string{cue, long}, failure: retryableServerError, jev: jevNoul("0.5"), jevCalls: 1},
+		{name: "cued bound refusal switches", reads: []string{cue, long, chatTextChunk("tail")}, jev: jevNoul("0.97"), switched: true, jevCalls: 1, log: refusalProseReason},
+		{name: "structured refusal after bound", reads: []string{cue, long, chainStreamRefusal}, jev: jevNoul("0.5"), jevCalls: 1, log: refusalAfterOutputLog},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, jev, req := proseTechnicalRequest(t, "openai", tc.jev)
+			reads := make([]fakeStreamRead, 0, len(tc.reads)+1)
+			for _, payload := range tc.reads {
+				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(payload)}})
+			}
+			if tc.failure != "" {
+				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Error: tc.failure, Done: true}})
+			} else {
+				reads[len(reads)-1].response.Done = true
+			}
+			for _, model := range performanceModels[:2] {
+				fake.streamResponses[model] = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: model}
+			}
+			fake.streamReads["gpt-6.3-astra"] = reads
+			fake.streamReads["claude-opus-5-5"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(chainStreamText), Done: true}}}
+			raw, err := executeStream(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := waitPluginClose(t, fake)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			models, emits := performanceModels[:1], tc.reads
+			if tc.switched {
+				models, emits = performanceModels[:2], []string{chainStreamText}
+			}
+			if env, _ := decodeHostEnvelope(t, raw); !env.OK || !slices.Equal(fake.streamModels, models) || !slices.Equal(fake.emits, emits) ||
+				(closed.Error != "") != (tc.failure != "" && !tc.switched) {
+				t.Fatalf("models=%v emits=%d close=%+v", fake.streamModels, len(fake.emits), closed)
+			}
+			if calls := len(jev.requests()); calls != tc.jevCalls {
+				t.Fatalf("jev calls = %d, want %d", calls, tc.jevCalls)
 			}
 			checkTechnicalRefusalLog(t, fake, tc.log, true)
 		})
