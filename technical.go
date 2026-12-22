@@ -89,8 +89,14 @@ var transientMessage = regexp.MustCompile(`(?i)^(?:host model )?(?:(?:http|statu
 
 var modelUnavailableMessage = regexp.MustCompile(`(?i)\b(?:model[_ -]?not[_ -]?found|unknown provider for model|(?:requested )?model (?:is )?(?:not found|unavailable|not available))\b`)
 
-// invalid_request_error is expected when a provider rejects a missing model;
-// policy, refusal, authentication, and cancellation markers still stop retries.
+// The whole code or type, not a substring of it: a missing model is reported
+// with a catalog code or the invalid request type and nothing else. Any other
+// value, conflicting or merely ambiguous, is a different failure.
+var modelUnavailableCode = regexp.MustCompile(`(?i)^(?:(?:requested[_ -]?)?model[_ -]?(?:not[_ -]?found|unavailable|not[_ -]?available)|` +
+	`not[_ -]?found(?:[_ -]?error)?|invalid[_ -]?request(?:[_ -]?error)?)$`)
+
+// Free text and other values still stop a retry when they read as policy,
+// refusal, authentication, or cancellation.
 var modelUnavailableConflict = regexp.MustCompile(`(?i)refus|policy|filter|safety|safeguard|blocked|moderation|sensitive|auth|forbidden|permission|cancel|deadline|quota|billing|\btool_call|function_call`)
 
 // 400 and 404 are how a provider reports a model its catalog does not have;
@@ -102,17 +108,29 @@ func permanentClientStatus(status int) bool {
 
 // Providers carry the HTTP status in a field as well, under any of these names.
 func statusField(key string) bool {
-	switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
-	case "code", "status", "statuscode", "httpstatus", "httpstatuscode":
+	switch normalizeKey(key) {
+	case "status", "statuscode", "httpstatus", "httpstatuscode":
 		return true
 	}
 	return false
 }
 
+// The provider's own classification of the failure.
+func codeField(key string) bool {
+	switch normalizeKey(key) {
+	case "code", "type", "errorcode", "errortype":
+		return true
+	}
+	return false
+}
+
+func normalizeKey(key string) string {
+	return strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
+}
+
 // Conflict keys are exact after removing separators, so author is not auth.
 func modelUnavailableConflictKey(key string) bool {
-	key = strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
-	switch key {
+	switch normalizeKey(key) {
 	case "refusal", "refused", "policy", "policydecision", "contentpolicy", "filter", "filtered", "contentfilter",
 		"safety", "safeguard", "blocked", "moderation", "sensitive", "auth", "authentication", "authorization",
 		"forbidden", "permission", "cancel", "canceled", "cancelled", "deadline", "quota", "billing",
@@ -120,6 +138,66 @@ func modelUnavailableConflictKey(key string) bool {
 		return true
 	}
 	return false
+}
+
+// A code or type is positive proof of a missing model only in that exact form;
+// a numeric code is read as the HTTP status it mirrors.
+func modelUnavailableCodeValue(value gjson.Result) bool {
+	if !activeConflictValue(value) {
+		return true
+	}
+	text := strings.TrimSpace(value.String())
+	if status, err := strconv.Atoi(text); err == nil {
+		return !permanentClientStatus(status)
+	}
+	return modelUnavailableCode.MatchString(text)
+}
+
+// A flag is raised when the value asserts its key instead of describing
+// something else, so a compound key cannot smuggle a signal past the exact
+// names: "true", 1, and "1" raise it, a word or a path does not.
+func raisedFlag(value gjson.Result) bool {
+	switch value.Type {
+	case gjson.True:
+		return true
+	case gjson.Number:
+		return value.Num != 0
+	case gjson.String:
+		flag, err := strconv.ParseBool(strings.TrimSpace(value.Str))
+		return err == nil && flag
+	}
+	return false
+}
+
+// Compound keys spell one signal in snake, camel, or hyphen case.
+func keyWords(key string) []string {
+	var spaced strings.Builder
+	spaced.Grow(len(key) + 4)
+	for i := 0; i < len(key); i++ {
+		switch c := key[i]; {
+		case c >= 'A' && c <= 'Z':
+			if i > 0 {
+				spaced.WriteByte(' ')
+			}
+			spaced.WriteByte(c + 'a' - 'A')
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+			spaced.WriteByte(c)
+		default:
+			spaced.WriteByte(' ')
+		}
+	}
+	return strings.Fields(spaced.String())
+}
+
+// The key names a conflicting signal and the value turns it on: the key is
+// either that signal exactly, or a compound name carrying it as one word with
+// a raised flag as its value. Descriptive metadata such as author, authority,
+// or authorization_hint names no signal and stays neutral.
+func conflictSignal(key string, value gjson.Result) bool {
+	if modelUnavailableConflictKey(key) {
+		return activeConflictValue(value)
+	}
+	return raisedFlag(value) && slices.ContainsFunc(keyWords(key), modelUnavailableConflictKey)
 }
 
 func activeConflictValue(value gjson.Result) bool {
@@ -144,13 +222,15 @@ func modelUnavailableConflictJSON(root gjson.Result, depth int, budget *int) boo
 	}
 	conflict := false
 	root.ForEach(func(key, value gjson.Result) bool {
-		if *budget--; *budget < 0 || modelUnavailableConflictKey(key.Str) && activeConflictValue(value) {
+		if *budget--; *budget < 0 || conflictSignal(key.Str, value) {
 			conflict = true
 			return false
 		}
 		switch {
 		case value.IsObject() || value.IsArray():
 			conflict = modelUnavailableConflictJSON(value, depth+1, budget)
+		case codeField(key.Str):
+			conflict = !modelUnavailableCodeValue(value)
 		case statusField(key.Str):
 			nested, err := strconv.Atoi(strings.TrimSpace(value.String()))
 			conflict = err == nil && permanentClientStatus(nested) ||
@@ -176,11 +256,16 @@ func modelUnavailableFailure(status int, message string) bool {
 		return modelUnavailableMessage.MatchString(message) && !modelUnavailableConflict.MatchString(message)
 	}
 	root := gjson.Parse(message)
+	// An answer or a tool call in the same payload is output, not a catalog miss.
+	if root.Get("choices").Exists() || root.Get("output").Exists() {
+		return false
+	}
 	budget := 256
 	if modelUnavailableConflictJSON(root, 0, &budget) {
 		return false
 	}
-	for _, path := range []string{"error.message", "message", "error.code", "code", "error.type", "type", "error"} {
+	// The error object as a whole is not proof: its own fields are read above.
+	for _, path := range []string{"error.message", "message", "error.code", "code", "error.type", "type"} {
 		if modelUnavailableMessage.MatchString(root.Get(path).String()) {
 			return true
 		}
@@ -210,6 +295,12 @@ func technicalFailure(status int, body []byte, err error) bool {
 	}
 	if modelUnavailableFailure(status, message) {
 		return true
+	}
+	if modelUnavailableMessage.MatchString(message) {
+		// The payload claims a missing model and did not qualify above: a
+		// conflicting code, raised flag, permanent status, or output shape
+		// vetoed it. The transient paths below must not undo that veto.
+		return false
 	}
 	if status != 0 && status != 429 && (status < 500 || status >= 600) {
 		return false

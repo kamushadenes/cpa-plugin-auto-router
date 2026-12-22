@@ -26,6 +26,8 @@ smoke: build
 	python3 scripts/plugin_smoke.py --case refusal-en
 	python3 scripts/plugin_smoke.py --case refusal-pt --source-format openai-response
 	python3 scripts/plugin_smoke.py --case structured --prose-refusal false
+	python3 scripts/plugin_smoke.py --case model-not-found
+	python3 scripts/plugin_smoke.py --case model-not-found --source-format openai-response
 # The plugin set is only re-evaluated on a config reload, and the watcher reloads only on a config
 # content change: append a deploy marker (the existing convention at the end of config.yaml).
 install: build

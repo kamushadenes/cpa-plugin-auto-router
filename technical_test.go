@@ -287,6 +287,52 @@ func TestModelUnavailableConflictKeys(t *testing.T) {
 	}
 }
 
+// A payload can claim a missing model and in the same breath raise an auth,
+// policy, filter, or cancellation flag under a compound key, carry a code no
+// missing model produces, or hold an answer. None of those is a catalog miss.
+var conflictingCatalogErrors = []struct{ name, payload string }{
+	{"authentication flag", `{"error":{"message":"model_not_found","authentication_error":true}}`},
+	{"policy flag", `{"error":{"message":"model_not_found","policy_violation":true}}`},
+	{"filter flag", `{"error":{"message":"model_not_found","content_filtered":true}}`},
+	{"cancellation flag", `{"error":{"message":"model_not_found","request_cancelled":true}}`},
+	{"invalid key code", `{"error":{"message":"model_not_found","code":"invalid_api_key"}}`},
+	{"camel auth flag", `{"error":{"message":"model_not_found","authenticationError":1}}`},
+	{"hyphen filter flag", `{"error":{"message":"model_not_found","content-filtered":"true"}}`},
+	{"flag in array", `{"error":{"message":"model_not_found","details":[{"policyViolation":true}]}}`},
+	{"code in array", `{"error":{"message":"model_not_found","details":[{"code":"invalid_api_key"}]}}`},
+	{"ambiguous code", `{"error":{"message":"model_not_found","code":"server_error"}}`},
+	{"text output", `{"choices":[{"message":{"content":"hello"}}],"error":{"message":"model_not_found"}}`},
+	{"tool output", `{"output":[{"type":"function_call"}],"error":{"message":"model_not_found"}}`},
+}
+
+// The veto holds in the classifier and in both request paths: a conflicting
+// payload spends no further model, streaming or not.
+func TestTechnicalConflictingCatalogError(t *testing.T) {
+	for _, tc := range conflictingCatalogErrors {
+		t.Run(tc.name, func(t *testing.T) {
+			callback := "host_call_failed: " + tc.payload
+			if modelUnavailableFailure(0, tc.payload) || technicalFailure(0, nil, errors.New(callback)) {
+				t.Fatal("conflicting payload accepted as a catalog miss")
+			}
+			fake, req := performanceRequest(t, "openai")
+			fake.executeErrors[performanceModels[0]] = errors.New(callback)
+			raw, err := execute(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if env, _ := decodeHostEnvelope(t, raw); env.OK || !slices.Equal(fake.executeModels, performanceModels[:1]) {
+				t.Fatalf("models=%v result=%s", fake.executeModels, raw)
+			}
+			fake, req = performanceRequest(t, "openai")
+			fake.streamResponses[performanceModels[0]] = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: "first"}
+			fake.streamReads["first"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{
+				Error: callback, Done: true,
+			}}}
+			checkTechnicalStreamRetry(t, fake, req, false)
+		})
+	}
+}
+
 func TestTechnicalStopsOnFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, format, body string
