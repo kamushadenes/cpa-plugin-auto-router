@@ -86,6 +86,34 @@ var transientMessage = regexp.MustCompile(`(?i)^(?:host model )?(?:(?:http|statu
 	`(?:server |model )?overload(?:ed)?(?:_error)?|bad gateway|(?:service|upstream|temporarily)[ _-]unavailable|` +
 	`(?:gateway|upstream)[ _-]time(?:d )?out|stream stalled|connection reset by peer|connection refused))\.?$`)
 
+var modelUnavailableMessage = regexp.MustCompile(`(?i)\b(?:model[_ -]?not[_ -]?found|unknown provider for model|(?:requested )?model (?:is )?(?:not found|unavailable|not available))\b`)
+
+// invalid_request_error is expected when a provider rejects a missing model;
+// policy, refusal, authentication, and cancellation markers still stop retries.
+var modelUnavailableConflict = regexp.MustCompile(`(?i)refus|policy|filter|safety|safeguard|blocked|moderation|sensitive|auth|forbidden|permission|cancel|deadline|quota|billing|\btool_call|function_call`)
+
+func modelUnavailableFailure(status int, message string) bool {
+	if status == 401 || status == 403 || status == 407 || message == "" {
+		return false
+	}
+	if !gjson.Valid(message) {
+		return modelUnavailableMessage.MatchString(message) && !modelUnavailableConflict.MatchString(message)
+	}
+	root := gjson.Parse(message)
+	unavailable := false
+	for _, path := range []string{"error.message", "message", "error.code", "code", "error.type", "type", "error"} {
+		value := root.Get(path).String()
+		if modelUnavailableMessage.MatchString(value) {
+			unavailable = true
+			continue
+		}
+		if modelUnavailableConflict.MatchString(value) {
+			return false
+		}
+	}
+	return unavailable
+}
+
 func technicalFailure(status int, body []byte, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -99,15 +127,18 @@ func technicalFailure(status int, body []byte, err error) bool {
 		}
 		status, body = stream.status, stream.body
 	}
-	if status != 0 && status != 429 && (status < 500 || status >= 600) {
-		return false
-	}
 	message := strings.TrimSpace(string(body))
 	if status == 0 {
 		message = strings.TrimSpace(err.Error())
 		for _, prefix := range []string{"host_callback_error: ", "executor_error: ", "host_error: ", "host_call_failed: "} {
 			message = strings.TrimPrefix(message, prefix)
 		}
+	}
+	if modelUnavailableFailure(status, message) {
+		return true
+	}
+	if status != 0 && status != 429 && (status < 500 || status >= 600) {
+		return false
 	}
 	if message == "" {
 		return status == 429 || status == 502 || status == 503 || status == 504 || status == 529

@@ -145,6 +145,34 @@ func TestTechnicalHostCallFailed(t *testing.T) {
 	}
 }
 
+const modelNotFoundCallback = `host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","type":"invalid_request_error","code":"model_not_found","param":"model"}}`
+
+func TestTechnicalModelNotFoundHostCallback(t *testing.T) {
+	for _, format := range []string{"openai", "openai-response"} {
+		t.Run(format, func(t *testing.T) {
+			fake, req := performanceRequest(t, format)
+			fake.executeErrors[performanceModels[0]] = errors.New(modelNotFoundCallback)
+			fake.executeErrors[performanceModels[1]] = errors.New(modelNotFoundCallback)
+			body := chainAnswerBody
+			if format == "openai-response" {
+				body = `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`
+			}
+			fake.executeResponses[chainFirst] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(body)}
+
+			raw, err := execute(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, resp := decodeHostEnvelope(t, raw)
+			const header = `asteras/canopus;technical-failover;failed_from=["gpt-6.3-astra","claude-opus-5-5"]`
+			if !env.OK || !slices.Equal(fake.executeModels, performanceModels[:3]) || string(resp.Payload) != body ||
+				resp.Headers.Get("X-Auto-Router") != header || len(fake.logs) != 0 {
+				t.Fatalf("models=%v result=%s", fake.executeModels, raw)
+			}
+		})
+	}
+}
+
 func TestTechnicalStopsOnFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, format, body string
@@ -175,6 +203,8 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "callback refusal", err: errors.New(`host_call_failed: HTTP 500: claude refusal (cyber)`)},
 		{name: "callback filter", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"content_filter"}}`)},
 		{name: "callback auth", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":401}}`)},
+		{name: "model not found with auth conflict", err: errors.New(`host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","type":"authentication_error","code":"model_not_found"}}`)},
+		{name: "model not found with filter conflict", err: errors.New(`host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","type":"model_not_found","code":"content_filter"}}`)},
 		{name: "callback canceled", err: errors.New(`host_call_failed: context canceled`)},
 		{name: "callback ambiguous", err: errors.New(`host_call_failed: {"error":{"code":"server_error"}}`)},
 		{name: "timeout code only", err: errors.New(`host_call_failed: {"error":{"code":"timeout"}}`)},
@@ -271,10 +301,12 @@ func TestTechnicalResponses(t *testing.T) {
 
 func TestTechnicalStreamCallback(t *testing.T) {
 	for _, tc := range []struct {
-		name, message, payload string
-		retry                  bool
+		name, format, message, payload string
+		retry                          bool
 	}{
 		{name: "unavailable", message: unavailableCallback, retry: true},
+		{name: "model not found chat", message: modelNotFoundCallback, retry: true},
+		{name: "model not found responses", format: "openai-response", message: modelNotFoundCallback, retry: true},
 		{name: "gateway timeout", message: gatewayTimeoutCallback, retry: true},
 		{name: "upstream timeout", message: `host_call_failed: {"error":{"message":"Upstream timeout","code":"timeout"}}`, retry: true},
 		{name: "rate limit", message: "host_call_failed: rate_limit_exceeded", retry: true},
@@ -287,7 +319,11 @@ func TestTechnicalStreamCallback(t *testing.T) {
 		{name: "ambiguous", message: "host_call_failed: HTTP 500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fake, req := performanceRequest(t, "openai")
+			format := tc.format
+			if format == "" {
+				format = "openai"
+			}
+			fake, req := performanceRequest(t, format)
 			fake.streamResponses[performanceModels[0]] = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: "first"}
 			fake.streamReads["first"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{
 				Error: tc.message, Payload: []byte(tc.payload), Done: true,
