@@ -121,6 +121,7 @@ func TestTechnicalHostCallFailed(t *testing.T) {
 		{"503 unavailable", unavailableCallback},
 		{"429 status code", `host_call_failed: {"status_code":429}`},
 		{"503 nested status code", `host_call_failed: {"error":{"statusCode":503}}`},
+		{"model not found nested catalog status", `host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found","details":{"status":404}}}`},
 		{"504 gateway timeout", gatewayTimeoutCallback},
 		{"server_error retry notice", "host_call_failed: " + retryableServerError},
 		{"server_error null code", "host_call_failed: " + serverErrorHead + `"code":null}}`},
@@ -173,6 +174,82 @@ func TestTechnicalModelNotFoundHostCallback(t *testing.T) {
 	}
 }
 
+// A provider that answers 400 or 404 for a model missing from its catalog must
+// still hand the request to the next model in the chain.
+func TestTechnicalModelNotFoundStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{name: "400", status: 400},
+		{name: "404", status: 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, req := performanceRequest(t, "openai")
+			fake.executeResponses[performanceModels[0]] = pluginapi.HostModelExecutionResponse{
+				StatusCode: tc.status,
+				Body:       []byte(`{"error":{"message":"unknown provider for model gpt-6.3-astra","type":"invalid_request_error","code":"model_not_found","param":"model"}}`),
+			}
+			fake.executeResponses[performanceModels[1]] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(chainAnswerBody)}
+			raw, err := execute(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, resp := decodeHostEnvelope(t, raw)
+			if !env.OK || !slices.Equal(fake.executeModels, performanceModels[:2]) || string(resp.Payload) != chainAnswerBody {
+				t.Fatalf("models=%v result=%s", fake.executeModels, raw)
+			}
+		})
+	}
+}
+
+// One field can carry the unavailability notice and a conflicting signal at
+// once, and providers nest codes and statuses under error.details, so the whole
+// payload is scanned before a retry is accepted.
+func TestModelUnavailableConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		message string
+		retry   bool
+	}{
+		{name: "clean callback", retry: true,
+			message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","type":"invalid_request_error","code":"model_not_found","param":"model"}}`},
+		{name: "clean status 400", status: 400, retry: true,
+			message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found"}}`},
+		{name: "clean plain text", message: "unknown provider for model gpt-6.3-astra", retry: true},
+		{name: "catalog status 404", status: 404, retry: true,
+			message: `{"error":{"message":"model_not_found","code":"model_not_found","details":{"status":404}}}`},
+		{name: "nested transient status", retry: true,
+			message: `{"error":{"message":"model_not_found","details":{"status":503}}}`},
+		{name: "message filter", message: `{"error":{"message":"model_not_found: blocked by the content filter"}}`},
+		{name: "message refusal", message: `{"error":{"message":"unknown provider for model gpt-6.3-astra (request refused)"}}`},
+		{name: "message canceled", message: `{"error":{"message":"model not found; request canceled"}}`},
+		{name: "message auth", message: `{"error":{"message":"unknown provider for model gpt-6.3-astra, authentication required","code":"model_not_found"}}`},
+		{name: "nested code filter", message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found","details":{"code":"content_filter"}}}`},
+		{name: "nested type auth", message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found","details":{"type":"authentication_error"}}}`},
+		{name: "nested status 401", message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","details":{"status":401}}}`},
+		{name: "nested status_code 403", message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","details":{"status_code":403}}}`},
+		{name: "nested statusCode 407", message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","details":{"statusCode":"407"}}}`},
+		{name: "nested permanent 4xx", message: `{"error":{"message":"model_not_found","details":{"status":451}}}`},
+		{name: "mixed root and nested", message: `{"code":"model_not_found","status":404,"error":{"message":"unknown provider for model gpt-6.3-astra","details":{"reason":"safety_block"}}}`},
+		{name: "mixed nested and root policy", message: `{"policy_decision":"deny","error":{"message":"model_not_found","details":{"status":404}}}`},
+		{name: "malformed payload", message: `{"error":{"message":"model_not_found"`},
+		{name: "plain text conflict", message: "model_not_found: blocked by policy"},
+		{name: "auth status", status: 401,
+			message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found"}}`},
+		{name: "permanent status 402", status: 402,
+			message: `{"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found"}}`},
+		{name: "generic 4xx", status: 400, message: `{"error":{"message":"bad request"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := modelUnavailableFailure(tc.status, tc.message); got != tc.retry {
+				t.Fatalf("modelUnavailableFailure = %v, want %v", got, tc.retry)
+			}
+		})
+	}
+}
+
 func TestTechnicalStopsOnFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, format, body string
@@ -205,6 +282,10 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "callback auth", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":401}}`)},
 		{name: "model not found with auth conflict", err: errors.New(`host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","type":"authentication_error","code":"model_not_found"}}`)},
 		{name: "model not found with filter conflict", err: errors.New(`host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","type":"model_not_found","code":"content_filter"}}`)},
+		{name: "model not found nested filter", err: errors.New(`host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found","details":{"code":"content_filter"}}}`)},
+		{name: "model not found nested auth status", err: errors.New(`host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found","details":{"status":401}}}`)},
+		{name: "model not found message policy", err: errors.New(`host_call_failed: {"error":{"message":"model_not_found: blocked by policy"}}`)},
+		{name: "model not found malformed payload", err: errors.New(`host_call_failed: {"error":{"message":"model_not_found"`)},
 		{name: "callback canceled", err: errors.New(`host_call_failed: context canceled`)},
 		{name: "callback ambiguous", err: errors.New(`host_call_failed: {"error":{"code":"server_error"}}`)},
 		{name: "timeout code only", err: errors.New(`host_call_failed: {"error":{"code":"timeout"}}`)},
@@ -307,6 +388,8 @@ func TestTechnicalStreamCallback(t *testing.T) {
 		{name: "unavailable", message: unavailableCallback, retry: true},
 		{name: "model not found chat", message: modelNotFoundCallback, retry: true},
 		{name: "model not found responses", format: "openai-response", message: modelNotFoundCallback, retry: true},
+		{name: "model not found nested conflict", message: `host_call_failed: {"error":{"message":"unknown provider for model gpt-6.3-astra","code":"model_not_found","details":{"type":"authentication_error"}}}`},
+		{name: "model not found nested conflict responses", format: "openai-response", message: `host_call_failed: {"error":{"message":"model_not_found","details":{"status":403}}}`},
 		{name: "gateway timeout", message: gatewayTimeoutCallback, retry: true},
 		{name: "upstream timeout", message: `host_call_failed: {"error":{"message":"Upstream timeout","code":"timeout"}}`, retry: true},
 		{name: "rate limit", message: "host_call_failed: rate_limit_exceeded", retry: true},

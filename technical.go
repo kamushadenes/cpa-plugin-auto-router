@@ -7,6 +7,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -92,26 +93,73 @@ var modelUnavailableMessage = regexp.MustCompile(`(?i)\b(?:model[_ -]?not[_ -]?f
 // policy, refusal, authentication, and cancellation markers still stop retries.
 var modelUnavailableConflict = regexp.MustCompile(`(?i)refus|policy|filter|safety|safeguard|blocked|moderation|sensitive|auth|forbidden|permission|cancel|deadline|quota|billing|\btool_call|function_call`)
 
+// 400 and 404 are how a provider reports a model its catalog does not have;
+// 429 is a rate limit the next model can still answer. Every other 4xx is a
+// permanent client failure that another model does not resolve.
+func permanentClientStatus(status int) bool {
+	return status >= 400 && status < 500 && status != 400 && status != 404 && status != 429
+}
+
+// Providers carry the HTTP status in a field as well, under any of these names.
+func statusField(key string) bool {
+	switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
+	case "code", "status", "statuscode", "httpstatus", "httpstatuscode":
+		return true
+	}
+	return false
+}
+
+// Bounded, fail-closed scan of the whole payload: a conflicting signal can sit
+// in a key, in the same string as the unavailability notice, or in a nested
+// status number, so exceeding the depth or the node budget also vetoes.
+func modelUnavailableConflictJSON(root gjson.Result, depth int, budget *int) bool {
+	if depth > 8 {
+		return true
+	}
+	conflict := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		if *budget--; *budget < 0 || modelUnavailableConflict.MatchString(key.Str) {
+			conflict = true
+			return false
+		}
+		switch {
+		case value.IsObject() || value.IsArray():
+			conflict = modelUnavailableConflictJSON(value, depth+1, budget)
+		case statusField(key.Str):
+			nested, err := strconv.Atoi(strings.TrimSpace(value.String()))
+			conflict = err == nil && permanentClientStatus(nested) ||
+				modelUnavailableConflict.MatchString(value.String())
+		default:
+			conflict = modelUnavailableConflict.MatchString(value.String())
+		}
+		return !conflict
+	})
+	return conflict
+}
+
 func modelUnavailableFailure(status int, message string) bool {
-	if status == 401 || status == 403 || status == 407 || message == "" {
+	if permanentClientStatus(status) || message == "" {
 		return false
 	}
 	if !gjson.Valid(message) {
+		// A payload that opens as JSON but does not parse is truncated or
+		// malformed: its unread remainder can hold any signal.
+		if strings.HasPrefix(message, "{") || strings.HasPrefix(message, "[") {
+			return false
+		}
 		return modelUnavailableMessage.MatchString(message) && !modelUnavailableConflict.MatchString(message)
 	}
 	root := gjson.Parse(message)
-	unavailable := false
+	budget := 256
+	if modelUnavailableConflictJSON(root, 0, &budget) {
+		return false
+	}
 	for _, path := range []string{"error.message", "message", "error.code", "code", "error.type", "type", "error"} {
-		value := root.Get(path).String()
-		if modelUnavailableMessage.MatchString(value) {
-			unavailable = true
-			continue
-		}
-		if modelUnavailableConflict.MatchString(value) {
-			return false
+		if modelUnavailableMessage.MatchString(root.Get(path).String()) {
+			return true
 		}
 	}
-	return unavailable
+	return false
 }
 
 func technicalFailure(status int, body []byte, err error) bool {
