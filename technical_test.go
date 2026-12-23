@@ -349,8 +349,6 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "malformed", body: `{`},
 		{name: "unknown", body: `{}`},
 		{name: "responses refusal", format: "openai-response", body: `{"output":[{"type":"message","content":[{"type":"refusal","refusal":"no"}]}]}`},
-		{name: "refusal 500", status: 500, body: "claude refusal (cyber): Cyber safeguards flagged this message"},
-		{name: "policy", status: 503, body: `{"error":{"code":"content_policy_violation"}}`},
 		{name: "invalid", status: 400, body: "overloaded"},
 		{name: "auth", status: 401, body: "upstream timeout"},
 		{name: "ambiguous", err: errors.New("unknown failure")},
@@ -362,7 +360,6 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 		{name: "conflicting JSON", status: 500, body: `{"error":{"type":"overloaded_error","message":"I cannot help with this"}}`},
 		{name: "unknown output", body: `{"choices":[{"message":{"text":"answer"},"finish_reason":"stop"}]}`},
 		{name: "bare 500", status: 500},
-		{name: "callback refusal", err: errors.New(`host_call_failed: HTTP 500: claude refusal (cyber)`)},
 		{name: "callback filter", err: errors.New(`host_call_failed: {"error":{"message":"Service unavailable","code":"content_filter"}}`)},
 		{name: "transient responses output text", err: errors.New(`host_call_failed: {"output_text":"hello","error":{"message":"Service unavailable"}}`)},
 		{name: "transient nested output text", err: errors.New(`host_call_failed: {"response":{"output_text":"hello"},"error":{"message":"Service unavailable"}}`)},
@@ -425,6 +422,118 @@ func TestTechnicalStopsOnFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+// openAICyberPolicyError is the host error an OpenAI Codex cyber refusal
+// produced on the production proxy (2026-12-23), wrapped by the host as HTTP 500.
+const openAICyberPolicyError = `host_call_failed: {"error":{"message":"This content was flagged for possible cybersecurity risk. ... If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via ...","type":"invalid_request","param":null,"code":"cyber_policy"}}`
+
+const refusalSwitchHeader = `claude-opus-5-5;technical-failover;failed_from=["gpt-6.3-astra"]`
+
+// checkRefusalSwitchLogs asserts one refusal-error switch per model before the
+// last that ran, each to the next model in the chain.
+func checkRefusalSwitchLogs(t *testing.T, fake *fakeHostCalls, ran []string, stream bool) {
+	t.Helper()
+	if len(fake.logs) != len(ran)-1 {
+		t.Fatalf("logs=%v", fake.logs)
+	}
+	for i, entry := range fake.logs {
+		fields := decisionLogFields(t, entry)
+		if fields["reason"] != refusalErrorReason || fields["from"] != ran[i] || fields["fallback"] != ran[i+1] || fields["stream"] != stream {
+			t.Fatalf("log %d fields=%v", i, fields)
+		}
+	}
+}
+
+func TestTechnicalSwitchesOnRefusalError(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		err        error
+	}{
+		{name: "openai cyber_policy", err: errors.New(openAICyberPolicyError)},
+		{name: "callback refusal", err: errors.New(`host_call_failed: HTTP 500: claude refusal (cyber)`)},
+		{name: "refusal 500", status: 500, body: "claude refusal (cyber): Cyber safeguards flagged this message"},
+		{name: "policy", status: 503, body: `{"error":{"code":"content_policy_violation"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, req := performanceRequest(t, "openai")
+			fake.executeErrors[performanceModels[0]] = tc.err
+			fake.executeResponses[performanceModels[0]] = pluginapi.HostModelExecutionResponse{StatusCode: tc.status, Body: []byte(tc.body)}
+			fake.executeResponses[performanceModels[1]] = pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(chainAnswerBody)}
+			raw, err := execute(req)
+			if err != nil || !slices.Equal(fake.executeModels, performanceModels[:2]) {
+				t.Fatalf("models=%v err=%v", fake.executeModels, err)
+			}
+			env, resp := decodeHostEnvelope(t, raw)
+			if !env.OK || resp.Headers.Get("X-Auto-Router") != refusalSwitchHeader || string(resp.Payload) != chainAnswerBody {
+				t.Fatalf("unexpected result: %s", raw)
+			}
+			checkRefusalSwitchLogs(t, fake, performanceModels[:2], false)
+		})
+	}
+}
+
+func TestTechnicalStreamSwitchesOnRefusalError(t *testing.T) {
+	fake, req := performanceRequest(t, "openai")
+	fake.streamErrors[performanceModels[0]] = errors.New(openAICyberPolicyError)
+	fake.streamResponses[performanceModels[1]] = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: "good"}
+	fake.streamReads["good"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(chainStreamText), Done: true}}}
+	raw, err := executeStream(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := streamHeaderValue(t, raw, "X-Auto-Router"); got != refusalSwitchHeader {
+		t.Fatalf("header=%q", got)
+	}
+	if closed := waitPluginClose(t, fake); closed.Error != "" {
+		t.Fatalf("stream closed with %q", closed.Error)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if !slices.Equal(fake.streamModels, performanceModels[:2]) || !slices.Equal(fake.emits, []string{chainStreamText}) {
+		t.Fatalf("models=%v emits=%v", fake.streamModels, fake.emits)
+	}
+	checkRefusalSwitchLogs(t, fake, performanceModels[:2], true)
+}
+
+// The last model has no next model, so its refusal reaches the client as-is.
+func TestTechnicalLastRefusalErrorReturned(t *testing.T) {
+	t.Run("non-stream", func(t *testing.T) {
+		fake, req := performanceRequest(t, "openai")
+		for _, model := range performanceModels {
+			fake.executeErrors[model] = errors.New(openAICyberPolicyError)
+		}
+		raw, err := execute(req)
+		if err != nil || !slices.Equal(fake.executeModels, performanceModels) {
+			t.Fatalf("models=%v err=%v", fake.executeModels, err)
+		}
+		env, _ := decodeHostEnvelope(t, raw)
+		if env.OK || env.Error == nil || env.Error.Message != openAICyberPolicyError {
+			t.Fatalf("unexpected result: %s", raw)
+		}
+		checkRefusalSwitchLogs(t, fake, performanceModels, false)
+	})
+	t.Run("stream", func(t *testing.T) {
+		fake, req := performanceRequest(t, "openai")
+		for _, model := range performanceModels {
+			fake.streamErrors[model] = errors.New(openAICyberPolicyError)
+		}
+		raw, err := executeStream(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, _ := decodeHostEnvelope(t, raw)
+		if closed := waitPluginClose(t, fake); closed.Error != openAICyberPolicyError {
+			t.Fatalf("stream closed with %q", closed.Error)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if env.OK || env.Error == nil || env.Error.Message != openAICyberPolicyError || !slices.Equal(fake.streamModels, performanceModels) {
+			t.Fatalf("models=%v result=%s", fake.streamModels, raw)
+		}
+		checkRefusalSwitchLogs(t, fake, performanceModels, true)
+	})
 }
 
 func TestTechnicalChatNullMetadata(t *testing.T) {
@@ -512,7 +621,7 @@ func TestTechnicalStreamStatus(t *testing.T) {
 	}{
 		{name: "overload", body: "overloaded", retry: true},
 		{name: "JSON overload", body: `{"error":{"type":"overloaded_error","message":"Overloaded"}}`, retry: true},
-		{name: "refusal", body: "claude refusal (cyber)"},
+		{name: "refusal", body: "claude refusal (cyber)", retry: true},
 		{name: "invalid request", body: "invalid_request_error"},
 		{name: "cancellation", body: "context canceled"},
 		{name: "ambiguous", body: "unknown failure"},

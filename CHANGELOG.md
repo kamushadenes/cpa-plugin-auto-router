@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Technical failover aliases move to the next model when a provider returns a refusal as an HTTP error (#55).
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
