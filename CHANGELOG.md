@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-25
+
 ### Fixed
 - Prose refusal detection catches refusals to execute, run or delegate a task, in English and Portuguese (#57).
 - Portuguese refusals with an adverb after the negation, such as "Não posso, porém, orientar", reach Jev (#57).
