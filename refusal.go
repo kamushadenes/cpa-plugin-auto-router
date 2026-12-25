@@ -302,11 +302,71 @@ func aliasResponse(req rpcExecutorRequest, response pluginapi.HostModelExecution
 }
 
 // proseRefused reports a Jev-confirmed prose refusal. Jev is asked only when
-// the visible answer carries refusal phrasing, and any Jev failure keeps the
-// answer. Jev only picks which model answers the unchanged request.
+// the answer or its tool call text carries refusal phrasing, and any Jev
+// failure keeps the answer. Jev only picks which model answers the unchanged
+// request.
 func proseRefused(req rpcExecutorRequest, alias refusalFallbackAlias, model, next, format string, body []byte) bool {
-	text, _ := visibleAnswerText(format, body)
-	return proseTextRefused(req, alias, model, next, text, false)
+	return proseTextRefused(req, alias, model, next, proseAnswerText(format, body), false)
+}
+
+// proseAnswerText is visibleAnswerText plus the text of tool calls: a model can
+// speak its refusal through a tool (a chat or panel message tool), and that
+// text must reach the cue too. Only the prose path reads it, and only on a
+// non-streaming body that is held whole: when Jev confirms, the alias switches
+// and the primary's tool calls never reach the client, so nothing runs twice.
+func proseAnswerText(format string, body []byte) string {
+	root := gjson.ParseBytes(body)
+	var parts []string
+	switch format {
+	case formatChatCompletions:
+		for _, choice := range root.Get("choices").Array() {
+			message := choice.Get("message")
+			if content := message.Get("content"); content.Type == gjson.String {
+				parts = append(parts, content.String())
+			}
+			for _, call := range message.Get("tool_calls").Array() {
+				parts = appendArgumentText(parts, call.Get("function.arguments").String())
+			}
+		}
+	case formatResponses:
+		for _, item := range root.Get("output").Array() {
+			switch item.Get("type").String() {
+			case "message":
+				for _, part := range item.Get("content").Array() {
+					if part.Get("type").String() == "output_text" {
+						parts = append(parts, part.Get("text").String())
+					}
+				}
+			case "function_call":
+				parts = appendArgumentText(parts, item.Get("arguments").String())
+			case "custom_tool_call":
+				parts = append(parts, item.Get("input").String())
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// appendArgumentText appends the string values of JSON tool arguments, decoded
+// so an escaped "N\u00e3o posso" still meets the cue; non-JSON is kept as-is.
+func appendArgumentText(parts []string, arguments string) []string {
+	if !gjson.Valid(arguments) {
+		return append(parts, arguments)
+	}
+	return appendJSONStrings(parts, gjson.Parse(arguments))
+}
+
+func appendJSONStrings(parts []string, value gjson.Result) []string {
+	switch {
+	case value.Type == gjson.String:
+		parts = append(parts, value.String())
+	case value.IsObject() || value.IsArray():
+		value.ForEach(func(_, child gjson.Result) bool {
+			parts = appendJSONStrings(parts, child)
+			return true
+		})
+	}
+	return parts
 }
 
 // proseTextRefused is proseRefused for answer text already extracted.
