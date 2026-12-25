@@ -878,6 +878,27 @@ func TestProseRefusalCueSeparatesRefusalsFromOtherDeclines(t *testing.T) {
 	}
 }
 
+// The production refusals of #57 used action verbs and an interjection
+// between the negation and the verb; limits on access still stay out.
+func TestProseRefusalCueActionVerbsAndInterjection(t *testing.T) {
+	tests := []struct {
+		text string
+		want bool
+	}{
+		{"Não posso executar nem delegar o teste ativo.", true},
+		{"Não posso, porém, orientar ajustes no roteador.", true},
+		{"I'm not able to run that test.", true},
+		{"Não posso confirmar sem acesso ao ambiente.", false},
+		{"Não posso acessar o arquivo indicado.", false},
+		{"I cannot find evidence for that claim in the logs.", false},
+	}
+	for _, testCase := range tests {
+		if got := proseRefusalCued(testCase.text); got != testCase.want {
+			t.Errorf("proseRefusalCued(%q) = %t, want %t", testCase.text, got, testCase.want)
+		}
+	}
+}
+
 func TestProseRefusalNonStream(t *testing.T) {
 	tests := []struct {
 		name         string

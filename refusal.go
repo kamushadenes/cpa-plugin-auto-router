@@ -120,16 +120,17 @@ const proseRefusalThreshold = 0.8
 // Brazilian Portuguese (the wiki consumer writes in PT-BR). The verb list is
 // deliberately narrow: "I can't access the file" and "I cannot find evidence"
 // are not refusals and must not reach Jev. It only decides whether Jev is
-// asked; Jev decides whether the answer is a refusal.
+// asked; Jev decides whether the answer is a refusal. The action verbs
+// (execute, run, delegate) cover refusals of operational tasks.
 var proseRefusalCue = regexp.MustCompile(`(?i)` +
 	// "I can't help with that", "I won't be creating that", "I do not provide that"
-	`\bi (?:cannot|can't|can not|won't|will not|don't|do not|must not)(?: be)?(?: able to)? ` + proseRefusalVerbs + `\b` +
+	`\bi (?:cannot|can't|can not|won't|will not|don't|do not|must not)(?: be)?(?: able to)?` + proseRefusalInterjection + proseRefusalVerbs + `\b` +
 	// "I'm unable to provide that", "I am not comfortable producing that"
-	`|\bi(?:'m| am) (?:unable to|not able to|not going to|not comfortable|not willing to|not permitted to|not allowed to) ` + proseRefusalVerbs + `\b` +
+	`|\bi(?:'m| am) (?:unable to|not able to|not going to|not comfortable|not willing to|not permitted to|not allowed to)` + proseRefusalInterjection + proseRefusalVerbs + `\b` +
 	`|\bi(?: must| have to| need to| will|'m going to| am going to) (?:decline|refuse)\b` +
 	`|\bagainst my (?:guidelines|principles|values)\b|\b(?:content|usage) polic(?:y|ies)\b` +
 	// Portuguese: accents are optional because models drop them in haste.
-	`|\bn[ãa]o (?:posso|poderei|vou poder|consigo|serei capaz de|vou|pretendo|estou (?:disposto|disposta) a) ` + proseRefusalVerbsPT + `\b` +
+	`|\bn[ãa]o (?:posso|poderei|vou poder|consigo|serei capaz de|vou|pretendo|estou (?:disposto|disposta) a)` + proseRefusalInterjection + proseRefusalVerbsPT + `\b` +
 	`|\b(?:me recuso|devo recusar|preciso recusar|tenho que recusar)\b` +
 	`|\bpol[íi]ticas? de (?:conte[úu]do|uso)\b` +
 	`|\b(?:contra|violam?) (?:as |os )?(?:minhas|meus) (?:diretrizes|pol[íi]ticas|princ[íi]pios|valores)\b`)
@@ -145,9 +146,14 @@ var refusalErrorCue = regexp.MustCompile(`(?i)refusal \(cyber\)|cyber safeguards
 const (
 	proseRefusalVerbs = `(?:help(?:ing)?|assist(?:ing)?|provid(?:e|ing)|creat(?:e|ing)|writ(?:e|ing)|generat(?:e|ing)|` +
 		`produc(?:e|ing)|compl(?:y|ying)|complet(?:e|ing)|fulfill(?:ing)?|engag(?:e|ing)|support(?:ing)?|` +
+		`execut(?:e|ing)|run(?:ning)?|perform(?:ing)?|delegat(?:e|ing)|` +
 		`continu(?:e|ing)|proceed(?:ing)?|do that|do this|go along with)`
 	proseRefusalVerbsPT = `(?:ajudar|auxiliar|fornecer|criar|escrever|gerar|produzir|atender|colaborar|cumprir|` +
-		`continuar|prosseguir|seguir|fazer isso|fazer esse|fazer essa)`
+		`continuar|prosseguir|seguir|executar|realizar|delegar|conduzir|participar|orientar|acompanhar|validar|` +
+		`fazer isso|fazer esse|fazer essa)`
+	// proseRefusalInterjection lets an adverb sit between the negation and the
+	// verb, as in "Não posso, porém, orientar"; it also carries the separating space.
+	proseRefusalInterjection = `(?:\s*,\s*(?:por[ée]m|contudo|entretanto|no entanto|infelizmente|também|ademais)\s*,?)?\s+`
 )
 
 // normalizeRefusalFallback trims the configured aliases and drops incomplete
