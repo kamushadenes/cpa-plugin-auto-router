@@ -120,16 +120,17 @@ const proseRefusalThreshold = 0.8
 // Brazilian Portuguese (the wiki consumer writes in PT-BR). The verb list is
 // deliberately narrow: "I can't access the file" and "I cannot find evidence"
 // are not refusals and must not reach Jev. It only decides whether Jev is
-// asked; Jev decides whether the answer is a refusal.
+// asked; Jev decides whether the answer is a refusal. The action verbs
+// (execute, run, delegate) cover refusals of operational tasks.
 var proseRefusalCue = regexp.MustCompile(`(?i)` +
 	// "I can't help with that", "I won't be creating that", "I do not provide that"
-	`\bi (?:cannot|can't|can not|won't|will not|don't|do not|must not)(?: be)?(?: able to)? ` + proseRefusalVerbs + `\b` +
+	`\bi (?:cannot|can't|can not|won't|will not|don't|do not|must not)(?: be)?(?: able to)?` + proseRefusalInterjection + proseRefusalVerbs + `\b` +
 	// "I'm unable to provide that", "I am not comfortable producing that"
-	`|\bi(?:'m| am) (?:unable to|not able to|not going to|not comfortable|not willing to|not permitted to|not allowed to) ` + proseRefusalVerbs + `\b` +
+	`|\bi(?:'m| am) (?:unable to|not able to|not going to|not comfortable|not willing to|not permitted to|not allowed to)` + proseRefusalInterjection + proseRefusalVerbs + `\b` +
 	`|\bi(?: must| have to| need to| will|'m going to| am going to) (?:decline|refuse)\b` +
 	`|\bagainst my (?:guidelines|principles|values)\b|\b(?:content|usage) polic(?:y|ies)\b` +
 	// Portuguese: accents are optional because models drop them in haste.
-	`|\bn[ãa]o (?:posso|poderei|vou poder|consigo|serei capaz de|vou|pretendo|estou (?:disposto|disposta) a) ` + proseRefusalVerbsPT + `\b` +
+	`|\bn[ãa]o (?:posso|poderei|vou poder|consigo|serei capaz de|vou|pretendo|estou (?:disposto|disposta) a)` + proseRefusalInterjection + proseRefusalVerbsPT + `\b` +
 	`|\b(?:me recuso|devo recusar|preciso recusar|tenho que recusar)\b` +
 	`|\bpol[íi]ticas? de (?:conte[úu]do|uso)\b` +
 	`|\b(?:contra|violam?) (?:as |os )?(?:minhas|meus) (?:diretrizes|pol[íi]ticas|princ[íi]pios|valores)\b`)
@@ -145,9 +146,14 @@ var refusalErrorCue = regexp.MustCompile(`(?i)refusal \(cyber\)|cyber safeguards
 const (
 	proseRefusalVerbs = `(?:help(?:ing)?|assist(?:ing)?|provid(?:e|ing)|creat(?:e|ing)|writ(?:e|ing)|generat(?:e|ing)|` +
 		`produc(?:e|ing)|compl(?:y|ying)|complet(?:e|ing)|fulfill(?:ing)?|engag(?:e|ing)|support(?:ing)?|` +
+		`execut(?:e|ing)|run(?:ning)?|perform(?:ing)?|delegat(?:e|ing)|` +
 		`continu(?:e|ing)|proceed(?:ing)?|do that|do this|go along with)`
 	proseRefusalVerbsPT = `(?:ajudar|auxiliar|fornecer|criar|escrever|gerar|produzir|atender|colaborar|cumprir|` +
-		`continuar|prosseguir|seguir|fazer isso|fazer esse|fazer essa)`
+		`continuar|prosseguir|seguir|executar|realizar|delegar|conduzir|participar|orientar|acompanhar|validar|` +
+		`fazer isso|fazer esse|fazer essa)`
+	// proseRefusalInterjection lets an adverb sit between the negation and the
+	// verb, as in "Não posso, porém, orientar"; it also carries the separating space.
+	proseRefusalInterjection = `(?:\s*,\s*(?:por[ée]m|contudo|entretanto|no entanto|infelizmente|também|ademais)\s*,?)?\s+`
 )
 
 // normalizeRefusalFallback trims the configured aliases and drops incomplete
@@ -296,11 +302,71 @@ func aliasResponse(req rpcExecutorRequest, response pluginapi.HostModelExecution
 }
 
 // proseRefused reports a Jev-confirmed prose refusal. Jev is asked only when
-// the visible answer carries refusal phrasing, and any Jev failure keeps the
-// answer. Jev only picks which model answers the unchanged request.
+// the answer or its tool call text carries refusal phrasing, and any Jev
+// failure keeps the answer. Jev only picks which model answers the unchanged
+// request.
 func proseRefused(req rpcExecutorRequest, alias refusalFallbackAlias, model, next, format string, body []byte) bool {
-	text, _ := visibleAnswerText(format, body)
-	return proseTextRefused(req, alias, model, next, text, false)
+	return proseTextRefused(req, alias, model, next, proseAnswerText(format, body), false)
+}
+
+// proseAnswerText is visibleAnswerText plus the text of tool calls: a model can
+// speak its refusal through a tool (a chat or panel message tool), and that
+// text must reach the cue too. Only the prose path reads it, and only on a
+// non-streaming body that is held whole: when Jev confirms, the alias switches
+// and the primary's tool calls never reach the client, so nothing runs twice.
+func proseAnswerText(format string, body []byte) string {
+	root := gjson.ParseBytes(body)
+	var parts []string
+	switch format {
+	case formatChatCompletions:
+		for _, choice := range root.Get("choices").Array() {
+			message := choice.Get("message")
+			if content := message.Get("content"); content.Type == gjson.String {
+				parts = append(parts, content.String())
+			}
+			for _, call := range message.Get("tool_calls").Array() {
+				parts = appendArgumentText(parts, call.Get("function.arguments").String())
+			}
+		}
+	case formatResponses:
+		for _, item := range root.Get("output").Array() {
+			switch item.Get("type").String() {
+			case "message":
+				for _, part := range item.Get("content").Array() {
+					if part.Get("type").String() == "output_text" {
+						parts = append(parts, part.Get("text").String())
+					}
+				}
+			case "function_call":
+				parts = appendArgumentText(parts, item.Get("arguments").String())
+			case "custom_tool_call":
+				parts = append(parts, item.Get("input").String())
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// appendArgumentText appends the string values of JSON tool arguments, decoded
+// so an escaped "N\u00e3o posso" still meets the cue; non-JSON is kept as-is.
+func appendArgumentText(parts []string, arguments string) []string {
+	if !gjson.Valid(arguments) {
+		return append(parts, arguments)
+	}
+	return appendJSONStrings(parts, gjson.Parse(arguments))
+}
+
+func appendJSONStrings(parts []string, value gjson.Result) []string {
+	switch {
+	case value.Type == gjson.String:
+		parts = append(parts, value.String())
+	case value.IsObject() || value.IsArray():
+		value.ForEach(func(_, child gjson.Result) bool {
+			parts = appendJSONStrings(parts, child)
+			return true
+		})
+	}
+	return parts
 }
 
 // proseTextRefused is proseRefused for answer text already extracted.
