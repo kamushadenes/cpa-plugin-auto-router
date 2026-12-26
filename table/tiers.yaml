@@ -5,7 +5,7 @@ flash: [glm-5.3-flash, deepseek-v4-flash, qwen-3.8-flash-next, mimo-v2.6-flash, 
 mid:   [gpt-5.6-luna, gpt-6-luna, gpt-5.6-terra, glm-5.3, kimi-k3, claude-sonnet-5,
         deepseek-v4-pro, qwen-3.8-max, minimax-m3, claude-haiku-5-5, mimo-v2.6-pro]
 top:   [gpt-6-astra, gpt-6-sol, gpt-5.6-sol, claude-opus-5, claude-opus-5-5,
-        gpt-6.1-sol, claude-sonnet-5-5, claude-opus-5-6, gpt-6.3-astra]
+        gpt-6.1-sol, claude-sonnet-5-5, gpt-6.3-astra]
 
 # Never routed. A key is an exact id or a prefix ending in *; the value is the reason.
 # The updater lists every match in the table's `pending` section.
@@ -18,3 +18,4 @@ exclude:
   kimi-k2.7-code: weak Artificial Analysis score (26 vs tiered peers); 128-256k context
   qwen-3.8-27b: weak Artificial Analysis score (34 xhigh vs tiered peers); 128-256k context
   claude-fable-*: operator policy, brainstorm, design and spec only, when requested by name; never routed
+  claude-opus-5-6: operator policy, use Opus 5.5 instead

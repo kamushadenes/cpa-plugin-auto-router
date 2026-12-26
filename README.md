@@ -243,7 +243,7 @@ admitted by the next run and routed once it is in the table (see [Model discover
 
 Each run reads the proxy catalog and settles every model in it, so a new release needs no edit in `table/tiers.yaml` or `updater/aliases.py`. A catalog ID ends up in `models` of the generated table or in its `pending` section, never in both. The checks run in this order:
 
-1. An `exclude` entry of `table/tiers.yaml` (an exact ID, or a prefix ending in `*`) or an ID starting with `abliterated-`: excluded, reason `policy`. Every `claude-fable-*` model is excluded this way.
+1. An `exclude` entry of `table/tiers.yaml` (an exact ID, or a prefix ending in `*`) or an ID starting with `abliterated-`: excluded, reason `policy`. Every `claude-fable-*` model is excluded this way, and so is `claude-opus-5-6` (operator policy: use `claude-opus-5-5`).
 2. A routing alias (owned by `auto-router`, an ID ending in `auto` or starting with `auto-`, or `codex-auto-review`): excluded, reason `routing-alias`.
 3. A non-chat ID (image, speech, embedding and similar) or a model whose models.dev output has no text: excluded, reason `non-chat`.
 4. Two IDs that differ only in punctuation (`foo-1.5`, `foo-1-5`): pending, reason `ambiguous`. Neither is admitted.
@@ -278,7 +278,7 @@ pending:
     since: "2026-12-22"
 ```
 
-The run also logs one line, for example `discovery admitted=['claude-opus-5-6'] excluded={'policy': 4} pending={'mystery-1': 'insufficient-metadata'}`.
+The run also logs one line, for example `discovery admitted=['claude-opus-5-7'] excluded={'policy': 4} pending={'mystery-1': 'insufficient-metadata'}`.
 
 Models also carry `owner` (the catalog's `owned_by`) and `open` (models.dev `open_weights`) so the plugin can tell routes apart. Tables written before this field exist still load.
 
