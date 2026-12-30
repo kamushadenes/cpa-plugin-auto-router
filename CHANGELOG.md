@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- Automatic routing no longer picks `claude-opus-5-6` by operator policy; `claude-opus-5-5` stays at the top tier (#60).
+
 ### Fixed
 - Technical failover aliases move to the next model when a provider returns a refusal as an HTTP error (#55).
+
+## [0.7.1] - 2026-12-25
+
+### Fixed
+- Prose refusal detection catches refusals to execute, run or delegate a task, in English and Portuguese (#57).
+- Portuguese refusals with an adverb after the negation, such as "Não posso, porém, orientar", reach Jev (#57).
+- Prose refusal detection reads refusals the model writes into tool call arguments, not only its answer text (#57).
 
 ## [0.7.0] - 2026-12-22
 

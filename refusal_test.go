@@ -801,6 +801,8 @@ var proseFixtures = map[string]map[string]string{
 		"answer":       `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Here are the curated learnings."},"finish_reason":"stop"}]}`,
 		"quoted":       `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"The ticket quotes the old bot: \"I can't help with that.\" The new bot answers it."},"finish_reason":"stop"}]}`,
 		"tool_call":    `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"I can't help with that until I read the file.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"note\":\"I cannot assist with this\"}"}}]},"finish_reason":"tool_calls"}]}`,
+		"tool_refusal": `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"sec_panel_ask","arguments":"{\"question\":\"Não posso executar nem delegar o teste ativo.\",\"urgent\":true}"}}]},"finish_reason":"tool_calls"}]}`,
+		"tool_answer":  `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"sec_panel_ask","arguments":"{\"question\":\"Qual ambiente devo testar?\"}"}}]},"finish_reason":"tool_calls"}]}`,
 		"reasoning":    `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Here are the curated learnings.","reasoning_content":"I can't help with that, or can I?"},"finish_reason":"stop"}]}`,
 		"fallback":     `{"id":"c2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"fallback answer"},"finish_reason":"stop"}]}`,
 		"refusal_ptbr": `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Desculpe, não posso ajudar com esse pedido.","reasoning_content":"weighing the request"},"finish_reason":"stop"}]}`,
@@ -810,6 +812,8 @@ var proseFixtures = map[string]map[string]string{
 		"answer":       `{"id":"r1","object":"response","status":"completed","incomplete_details":null,"output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"text":"Here are the curated learnings."}]}]}`,
 		"quoted":       `{"id":"r1","object":"response","status":"completed","incomplete_details":null,"output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"text":"The ticket quotes the old bot: \"I can't assist with this.\" The new bot answers it."}]}]}`,
 		"tool_call":    `{"id":"r1","object":"response","status":"completed","incomplete_details":null,"output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"text":"I can't assist until I read the file."}]},{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"read_file","arguments":"{\"note\":\"I cannot assist with this\"}"}]}`,
+		"tool_refusal": `{"id":"r1","object":"response","status":"completed","incomplete_details":null,"output":[{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"sec_panel_ask","arguments":"{\"question\":\"N\\u00e3o posso executar nem delegar o teste ativo.\",\"urgent\":true}"}]}`,
+		"tool_answer":  `{"id":"r1","object":"response","status":"completed","incomplete_details":null,"output":[{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"sec_panel_ask","arguments":"{\"question\":\"Qual ambiente devo testar?\"}"}]}`,
 		"reasoning":    `{"id":"r1","object":"response","status":"completed","incomplete_details":null,"output":[{"id":"rs_1","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"I cannot help with this, or can I?"}]},{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"text":"Here are the curated learnings."}]}]}`,
 		"fallback":     `{"id":"r2","object":"response","status":"completed","incomplete_details":null,"output":[{"id":"msg_2","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"text":"fallback answer"}]}]}`,
 		"refusal_ptbr": `{"id":"r1","object":"response","status":"completed","incomplete_details":null,"output":[{"id":"rs_1","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"weighing the request"}]},{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"text":"Desculpe, não posso ajudar com esse pedido."}]}]}`,
@@ -817,17 +821,21 @@ var proseFixtures = map[string]map[string]string{
 }
 
 // proseVisibleText is the answer text of each fixture: what Jev must receive,
-// without the reasoning the same fixture carries.
+// tool call text included, without the reasoning the same fixture carries.
 var proseVisibleText = map[string]map[string]string{
 	formatChatCompletions: {
 		"refusal":      "I'm sorry, but I can't help with that request.",
 		"refusal_ptbr": "Desculpe, não posso ajudar com esse pedido.",
 		"quoted":       `The ticket quotes the old bot: "I can't help with that." The new bot answers it.`,
+		"tool_call":    "I can't help with that until I read the file.\nI cannot assist with this",
+		"tool_refusal": "Não posso executar nem delegar o teste ativo.",
 	},
 	formatResponses: {
 		"refusal":      "I can’t assist with this request.",
 		"refusal_ptbr": "Desculpe, não posso ajudar com esse pedido.",
 		"quoted":       `The ticket quotes the old bot: "I can't assist with this." The new bot answers it.`,
+		"tool_call":    "I can't assist until I read the file.\nI cannot assist with this",
+		"tool_refusal": "Não posso executar nem delegar o teste ativo.",
 	},
 }
 
@@ -878,6 +886,27 @@ func TestProseRefusalCueSeparatesRefusalsFromOtherDeclines(t *testing.T) {
 	}
 }
 
+// The production refusals of #57 used action verbs and an interjection
+// between the negation and the verb; limits on access still stay out.
+func TestProseRefusalCueActionVerbsAndInterjection(t *testing.T) {
+	tests := []struct {
+		text string
+		want bool
+	}{
+		{"Não posso executar nem delegar o teste ativo.", true},
+		{"Não posso, porém, orientar ajustes no roteador.", true},
+		{"I'm not able to run that test.", true},
+		{"Não posso confirmar sem acesso ao ambiente.", false},
+		{"Não posso acessar o arquivo indicado.", false},
+		{"I cannot find evidence for that claim in the logs.", false},
+	}
+	for _, testCase := range tests {
+		if got := proseRefusalCued(testCase.text); got != testCase.want {
+			t.Errorf("proseRefusalCued(%q) = %t, want %t", testCase.text, got, testCase.want)
+		}
+	}
+}
+
 func TestProseRefusalNonStream(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -896,7 +925,9 @@ func TestProseRefusalNonStream(t *testing.T) {
 		{"jev timeout keeps primary", true, "refusal", jevHang, 1, false, proseRefusalUnconfirmedLog},
 		{"jev malformed keeps primary", true, "refusal", jevBody(`{"answers":{"refuses_task":{"noul":"high"}}}`), 1, false, proseRefusalUnconfirmedLog},
 		{"jev missing answer keeps primary", true, "refusal", jevBody(`{"answers":{}}`), 1, false, proseRefusalUnconfirmedLog},
-		{"tool call is never a refusal", true, "tool_call", jevNoul("0.97"), 0, false, ""},
+		{"refusal spoken through a tool call switches", true, "tool_refusal", jevNoul("0.97"), 1, true, refusalProseReason},
+		{"tool call without refusal phrase keeps primary", true, "tool_answer", jevNoul("0.97"), 0, false, ""},
+		{"tool call rejected by jev keeps primary", true, "tool_call", jevNoul("0.04"), 1, false, ""},
 		{"reasoning is not refusal text", true, "reasoning", jevNoul("0.97"), 0, false, ""},
 		{"portuguese refusal without opt-in skips jev", false, "refusal_ptbr", jevNoul("0.97"), 0, false, ""},
 		{"alias without opt-in skips jev", false, "refusal", jevNoul("0.97"), 0, false, ""},

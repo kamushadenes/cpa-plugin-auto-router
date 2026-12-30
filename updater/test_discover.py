@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - Makefile runs pytest from updater/
 
 TESTDATA = Path(__file__).with_name("testdata")
 TODAY = "2026-12-22"
+REAL_TIERS = Path(__file__).resolve().parents[1] / "table" / "tiers.yaml"
 
 
 def md_entry(cost_in, cost_out, context=1_000_000, inputs=("text", "image"), outputs=("text",), open_weights=False):
@@ -121,9 +122,9 @@ def entry(model_id, owner):
 
 def test_next_opus_and_astra_versions_are_discovered_without_static_entries(tmp_path, monkeypatch):
     world = World(
-        [entry("claude-opus-5-6", "anthropic"), entry("claude-opus-5-7", "anthropic"), entry("gpt-6.4-astra", "openai")],
+        [entry("claude-opus-5-7", "anthropic"), entry("claude-opus-5-8", "anthropic"), entry("gpt-6.4-astra", "openai")],
         modelsdev={
-            "anthropic": {"models": {"claude-opus-5-6": md_entry(4, 20), "claude-opus-5-7": md_entry(5, 25)}},
+            "anthropic": {"models": {"claude-opus-5-7": md_entry(5, 25), "claude-opus-5-8": md_entry(4, 20)}},
             "openai": {"models": {"gpt-6.4-astra": md_entry(9, 45, context=1_050_000)}},
             # a reseller with a different price must never be used for a first-party route
             "reseller": {"models": {"anthropic/claude-opus-5-7": md_entry(9, 99)}},
@@ -136,9 +137,9 @@ def test_next_opus_and_astra_versions_are_discovered_without_static_entries(tmp_
     table = run(tmp_path, monkeypatch, world)
 
     models = table["models"]
-    assert {m: models[m]["tier"] for m in ("claude-opus-5-6", "claude-opus-5-7", "gpt-6.4-astra")} == {
-        "claude-opus-5-6": "top",
+    assert {m: models[m]["tier"] for m in ("claude-opus-5-7", "claude-opus-5-8", "gpt-6.4-astra")} == {
         "claude-opus-5-7": "top",
+        "claude-opus-5-8": "top",
         "gpt-6.4-astra": "top",
     }
     assert models["claude-opus-5-7"]["cost"] == {"input": 5, "output": 25}
@@ -146,8 +147,8 @@ def test_next_opus_and_astra_versions_are_discovered_without_static_entries(tmp_
     new = models["claude-opus-5-7"]["scores"]["terminal-bench-4"][0]
     assert (new["value"], new["effort"]) == (80.0, "max")
     assert models["gpt-6.4-astra"]["scores"]["terminal-bench-4"][0]["value"] == 70.0
-    # 5.6 has no published rows yet: it must not inherit the 5.7 score
-    assert models["claude-opus-5-6"]["scores"] == {}
+    # 5.8 has no published rows yet: it must not inherit the 5.7 score
+    assert models["claude-opus-5-8"]["scores"] == {}
 
 
 def test_unbenchmarked_family_is_admitted_as_unscored_and_marked_open(tmp_path, monkeypatch):
@@ -281,24 +282,48 @@ def test_real_catalog_with_first_party_data_admits_chat_models_and_keeps_fable_m
     openai = {i["id"]: md_entry(8, 40) for i in real if i["owned_by"] == "openai" and "image" not in i["id"]}
     world = World(real, {"anthropic": {"models": anthropic}, "openai": {"models": openai}})
     table = run(tmp_path, monkeypatch, world)
-    for wanted in ("claude-opus-5-6", "gpt-6.3-astra", "claude-sonnet-5-6", "gpt-6.2-sol", "gpt-6.1-terra", "claude-opus-4.6"):
+    for wanted in ("claude-opus-5-5", "gpt-6.3-astra", "claude-sonnet-5-6", "gpt-6.2-sol", "gpt-6.1-terra", "claude-opus-4.6"):
         assert wanted in table["models"], wanted
-    assert table["models"]["claude-opus-5-6"]["tier"] == table["models"]["gpt-6.3-astra"]["tier"] == "top"
+    assert table["models"]["claude-opus-5-5"]["tier"] == table["models"]["gpt-6.3-astra"]["tier"] == "top"
     assert not any(m.startswith("claude-fable-") for m in table["models"])
     assert all(m["owner"] in {"anthropic", "openai"} for m in table["models"].values())
     assert table["pending"]["claude-fable-5-2"]["reason"] == "policy"
 
 
+def test_operator_policy_drops_opus_5_6_on_refresh_and_keeps_opus_5_5_top(tmp_path, monkeypatch):
+    real = json.loads((TESTDATA / "catalog_prod_sanitized.json").read_text())["data"]
+    catalog = real + [entry("claude-opus-5-7", "anthropic")]
+    anthropic = {i["id"].replace(".", "-"): md_entry(4, 20) for i in catalog if i["owned_by"] == "anthropic"}
+    world = World(catalog, {"anthropic": {"models": anthropic}})
+    out = tmp_path / "models.yaml"
+    before = run(tmp_path, monkeypatch, world, out=out)  # no policy yet: 5.6 is admitted
+    assert before["models"]["claude-opus-5-6"]["tier"] == "top"
+
+    (tmp_path / "tiers.yaml").write_text(REAL_TIERS.read_text())
+    table = run(tmp_path, monkeypatch, world, out=out)
+
+    assert "claude-opus-5-6" not in table["models"]
+    assert table["pending"]["claude-opus-5-6"] == {
+        "status": "excluded",
+        "reason": "policy",
+        "detail": "operator policy, use Opus 5.5 instead",
+        "since": TODAY,
+    }
+    # the exclusion is exact: 5.5 stays, and a later Opus version is still admitted at the top
+    assert table["models"]["claude-opus-5-5"]["tier"] == "top"
+    assert table["models"]["claude-opus-5-7"]["tier"] == "top"
+
+
 def test_source_outage_keeps_old_scores_and_still_admits_new_models(tmp_path, monkeypatch):
     out = tmp_path / "models.yaml"
-    catalog = [entry("claude-opus-5-6", "anthropic")]
-    modelsdev = {"anthropic": {"models": {"claude-opus-5-6": md_entry(4, 20), "claude-opus-5-8": md_entry(4, 20)}}}
-    published = {("vals-ai", "anthropic", "claude-opus-5-6"): eee_doc("anthropic", "claude-opus-5-6", 77.0)}
+    catalog = [entry("claude-opus-5-7", "anthropic")]
+    modelsdev = {"anthropic": {"models": {"claude-opus-5-7": md_entry(4, 20), "claude-opus-5-8": md_entry(4, 20)}}}
+    published = {("vals-ai", "anthropic", "claude-opus-5-7"): eee_doc("anthropic", "claude-opus-5-7", 77.0)}
     run(tmp_path, monkeypatch, World(catalog, modelsdev, eee=published), out=out)
 
     catalog.append(entry("claude-opus-5-8", "anthropic"))
     table = run(tmp_path, monkeypatch, World(catalog, modelsdev, eee_down=True), out=out)
-    assert table["models"]["claude-opus-5-6"]["scores"]["terminal-bench-4"][0]["value"] == 77.0
+    assert table["models"]["claude-opus-5-7"]["scores"]["terminal-bench-4"][0]["value"] == 77.0
     assert table["models"]["claude-opus-5-8"]["scores"] == {}
     assert table["models"]["claude-opus-5-8"]["tier"] == "top"
 
