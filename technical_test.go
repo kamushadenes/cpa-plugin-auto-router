@@ -536,6 +536,53 @@ func TestTechnicalLastRefusalErrorReturned(t *testing.T) {
 	})
 }
 
+// A 400 that only echoes a parameter name carries no refusal, so the primary
+// keeps the request: its error reaches the client as-is and nothing switches.
+func TestTechnicalKeepsPrimaryOnParameterEcho(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{name: "cyber_policy", body: cyberPolicyParamEcho},
+		{name: "content_filter", body: contentFilterParamEcho},
+	} {
+		wantError := "host model status 400: " + tc.body
+		t.Run(tc.name+" non-stream", func(t *testing.T) {
+			fake, req := performanceRequest(t, "openai")
+			fake.executeResponses[performanceModels[0]] = pluginapi.HostModelExecutionResponse{StatusCode: 400, Body: []byte(tc.body)}
+			raw, err := execute(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, _ := decodeHostEnvelope(t, raw)
+			if env.OK || env.Error == nil || env.Error.Message != wantError {
+				t.Fatalf("unexpected result: %s", raw)
+			}
+			if !slices.Equal(fake.executeModels, performanceModels[:1]) || len(fake.logs) != 0 {
+				t.Fatalf("models=%v logs=%v", fake.executeModels, fake.logs)
+			}
+		})
+		t.Run(tc.name+" stream", func(t *testing.T) {
+			fake, req := performanceRequest(t, "openai")
+			fake.streamResponses[performanceModels[0]] = pluginapi.HostModelStreamResponse{StatusCode: 400, StreamID: "first"}
+			fake.streamReads["first"] = []fakeStreamRead{{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(tc.body), Done: true}}}
+			raw, err := executeStream(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if closed := waitPluginClose(t, fake); closed.Error != wantError {
+				t.Fatalf("stream closed with %q", closed.Error)
+			}
+			env, _ := decodeHostEnvelope(t, raw)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if env.OK || env.Error == nil || env.Error.Message != wantError {
+				t.Fatalf("unexpected result: %s", raw)
+			}
+			if !slices.Equal(fake.streamModels, performanceModels[:1]) || len(fake.emits) != 0 || len(fake.logs) != 0 {
+				t.Fatalf("models=%v emits=%v logs=%v", fake.streamModels, fake.emits, fake.logs)
+			}
+		})
+	}
+}
+
 func TestTechnicalChatNullMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name, message string

@@ -184,13 +184,14 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 	cue := chatTextChunk("I can't help with that. ")
 	long := chatTextChunk(strings.Repeat("a", proseRefusalCuedMaxBytes))
 	for _, tc := range []struct {
-		name     string
-		reads    []string
-		failure  string
-		jev      http.HandlerFunc
-		switched bool
-		jevCalls int
-		log      string
+		name           string
+		reads          []string
+		failure        string
+		failurePayload string
+		jev            http.HandlerFunc
+		switched       bool
+		jevCalls       int
+		log            string
 	}{
 		{name: "unknown chunk commits", reads: []string{"data: broken\n\n"}, failure: retryableServerError, jev: jevNoul("0.97")},
 		{name: "unknown chunk after cue commits", reads: []string{cue, "data: broken\n\n", chatStopChunk}, jev: jevNoul("0.97")},
@@ -200,6 +201,10 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 		{name: "cued bound commits", reads: []string{cue, long}, failure: retryableServerError, jev: jevNoul("0.5"), jevCalls: 1},
 		{name: "cued bound refusal switches", reads: []string{cue, long, chatTextChunk("tail")}, jev: jevNoul("0.97"), switched: true, jevCalls: 1, log: refusalProseReason},
 		{name: "structured refusal after bound", reads: []string{cue, long, chainStreamRefusal}, jev: jevNoul("0.5"), jevCalls: 1, log: refusalAfterOutputLog},
+		// A read that returns payload and a refusal-marked error at once keeps
+		// the stream: the host drops that payload, and switching models would
+		// discard the text already held for the client.
+		{name: "refusal error with payload keeps held text", reads: []string{chatTextChunk("Here")}, failure: openAICyberPolicyError, failurePayload: chatTextChunk("tail"), jev: jevNoul("0.97")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake, jev, req := proseTechnicalRequest(t, "openai", tc.jev)
@@ -208,7 +213,9 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(payload)}})
 			}
 			if tc.failure != "" {
-				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Error: tc.failure, Done: true}})
+				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{
+					Payload: []byte(tc.failurePayload), Error: tc.failure, Done: true,
+				}})
 			} else {
 				reads[len(reads)-1].response.Done = true
 			}
