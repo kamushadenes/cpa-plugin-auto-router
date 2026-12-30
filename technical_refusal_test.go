@@ -201,10 +201,9 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 		{name: "cued bound commits", reads: []string{cue, long}, failure: retryableServerError, jev: jevNoul("0.5"), jevCalls: 1},
 		{name: "cued bound refusal switches", reads: []string{cue, long, chatTextChunk("tail")}, jev: jevNoul("0.97"), switched: true, jevCalls: 1, log: refusalProseReason},
 		{name: "structured refusal after bound", reads: []string{cue, long, chainStreamRefusal}, jev: jevNoul("0.5"), jevCalls: 1, log: refusalAfterOutputLog},
-		// A read that returns payload and a refusal-marked error at once keeps
-		// the stream: the host drops that payload, and switching models would
-		// discard the text already held for the client.
+		// A payload-bearing error keeps the primary stream and its full output.
 		{name: "refusal error with payload keeps held text", reads: []string{chatTextChunk("Here")}, failure: openAICyberPolicyError, failurePayload: chatTextChunk("tail"), jev: jevNoul("0.97")},
+		{name: "refusal error with payload before hold", reads: []string{chatReasoning(`"reasoning_content":"thinking"`)}, failure: openAICyberPolicyError, failurePayload: chatTextChunk("tail"), jev: jevNoul("0.97")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake, jev, req := proseTechnicalRequest(t, "openai", tc.jev)
@@ -231,13 +230,18 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 			closed := waitPluginClose(t, fake)
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			models, emits := performanceModels[:1], tc.reads
+			models, emits := performanceModels[:1], slices.Clone(tc.reads)
 			if tc.switched {
 				models, emits = performanceModels[:2], []string{chainStreamText}
+			} else if tc.failurePayload != "" {
+				emits = append(emits, tc.failurePayload)
 			}
-			if env, _ := decodeHostEnvelope(t, raw); !env.OK || !slices.Equal(fake.streamModels, models) || !slices.Equal(fake.emits, emits) ||
-				(closed.Error != "") != (tc.failure != "" && !tc.switched) {
-				t.Fatalf("models=%v emits=%d close=%+v", fake.streamModels, len(fake.emits), closed)
+			wantError := ""
+			if !tc.switched {
+				wantError = tc.failure
+			}
+			if env, _ := decodeHostEnvelope(t, raw); !env.OK || !slices.Equal(fake.streamModels, models) || !slices.Equal(fake.emits, emits) || closed.Error != wantError {
+				t.Fatalf("models=%v emits=%q close=%+v, want emits=%q error=%q", fake.streamModels, fake.emits, closed, emits, wantError)
 			}
 			if calls := len(jev.requests()); calls != tc.jevCalls {
 				t.Fatalf("jev calls = %d, want %d", calls, tc.jevCalls)

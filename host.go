@@ -512,7 +512,7 @@ func readHostStreamChunk(streamID string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if chunk.Error != "" {
-		return nil, false, &streamChunkError{message: chunk.Error, hasPayload: len(chunk.Payload) > 0}
+		return append([]byte(nil), chunk.Payload...), false, &streamChunkError{message: chunk.Error, hasPayload: len(chunk.Payload) > 0}
 	}
 	return append([]byte(nil), chunk.Payload...), chunk.Done, nil
 }

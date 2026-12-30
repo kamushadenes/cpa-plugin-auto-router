@@ -638,9 +638,13 @@ func guardAliasStream(req rpcExecutorRequest, alias refusalFallbackAlias, model,
 		}
 		payload, done, err = readHostStreamChunk(ready.streamID)
 		if err != nil {
+			if len(payload) > 0 {
+				buffered = append(buffered, payload)
+				bufferedBytes += len(payload)
+			}
 			closeRegisteredPluginHostStream(ready.streamID)
 			reason := onError(err)
-			if reason == "" && holding {
+			if reason == "" && (holding || len(payload) > 0) {
 				// Without the hold this answer would already have reached the client.
 				return refusalGuardedStream{ready: ready, buffered: buffered, model: model, err: err}, "", nil
 			}
