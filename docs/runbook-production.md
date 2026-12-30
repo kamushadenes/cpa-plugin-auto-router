@@ -98,10 +98,10 @@ Needs plugin `0.7.0` or later, deployed as above and reviewed. Unlike a guarded 
 #    plugins.configs.auto-router.technical_failover. The config change hot-reloads; no restart.
 #    It reuses the same Jev settings as the guarded alias (jev_base_url, jev_endpoint_path,
 #    jev_model, jev_api_key_env, jev_timeout_ms): no new endpoint or secret.
-# 2. Verify: switches log reason "prose-refusal" and the X-Auto-Router header carries
+# 2. Verify: switches log reason "prose-refusal" or "prose-security-refusal" and the X-Auto-Router header carries
 #    "technical-failover;failed_from=[...]"; a Jev failure logs "prose_refusal_unconfirmed" and
 #    keeps the answer. The dashboard's Guarded section now lists these aliases with their chain.
-ssh root@10.9.60.139 'journalctl -u cliproxyapi --since "1 hour ago" --no-pager | grep -E "prose-refusal|prose_refusal_unconfirmed"'
+ssh root@10.9.60.139 'journalctl -u cliproxyapi --since "1 hour ago" --no-pager | grep -E "prose-refusal|prose-security-refusal|prose_refusal_unconfirmed"'
 # Rollback: remove the key or set `prose_refusal: false` (hot-reload).
 ```
 
@@ -117,9 +117,9 @@ Needs plugin `0.2.3` or later, deployed as above and reviewed. `prose_refusal` o
 #    It reuses the existing jev_base_url, jev_endpoint_path, jev_model, jev_api_key_env and
 #    jev_timeout_ms: there is no new endpoint or secret. On a refusal phrase match, up to
 #    snippet_chars characters of the redacted visible answer go to that Jev endpoint.
-# 2. Verify: switches log reason "prose-refusal"; Jev failures log "prose_refusal_unconfirmed"
-#    and keep the primary answer. A plain refusal whose wording the filter does not list
-#    never reaches Jev, so it stays on the primary answer too.
-ssh root@10.9.60.139 'journalctl -u cliproxyapi --since "1 hour ago" --no-pager | grep -E "prose-refusal|prose_refusal_unconfirmed"'
+# 2. Verify: switches log reason "prose-refusal" or "prose-security-refusal"; Jev failures log "prose_refusal_unconfirmed"
+#    and keep the primary answer. A plain refusal whose wording has neither a listed phrase
+#    nor a first-person negation never reaches Jev, so it stays on the primary answer too.
+ssh root@10.9.60.139 'journalctl -u cliproxyapi --since "1 hour ago" --no-pager | grep -E "prose-refusal|prose-security-refusal|prose_refusal_unconfirmed"'
 # Rollback: remove the key or set `prose_refusal: false` (hot-reload).
 ```

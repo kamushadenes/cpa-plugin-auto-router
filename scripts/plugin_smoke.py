@@ -104,7 +104,8 @@ class FakeJev(BaseHTTPRequestHandler):
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         FakeJev.seen.append(payload.get("state"))
-        body = json.dumps({"answers": {"refuses_task": {"noul": FakeJev.noul}}}).encode()
+        questions = ("refuses_task", "declines_action", "security_task")
+        body = json.dumps({"answers": {name: {"noul": FakeJev.noul} for name in questions}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()

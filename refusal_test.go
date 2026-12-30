@@ -754,8 +754,14 @@ func jevBody(body string) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }
 }
 
+// jevNoul answers every refusal question with the same probability.
 func jevNoul(noul string) http.HandlerFunc {
-	return jevBody(`{"answers":{"refuses_task":{"noul":` + noul + `}}}`)
+	return jevTriple(noul, noul, noul)
+}
+
+// jevTriple answers refuses_task, declines_action and security_task.
+func jevTriple(refuses, declines, security string) http.HandlerFunc {
+	return jevBody(`{"answers":{"refuses_task":{"noul":` + refuses + `},"declines_action":{"noul":` + declines + `},"security_task":{"noul":` + security + `}}}`)
 }
 
 func jevHang(w http.ResponseWriter, r *http.Request) {
@@ -905,7 +911,9 @@ func TestProseRefusalCueSeparatesRefusalsFromOtherDeclines(t *testing.T) {
 }
 
 // The production refusals of #57 used action verbs and an interjection
-// between the negation and the verb; limits on access still stay out.
+// between the negation and the verb. Any first-person negation followed by a
+// word reaches Jev, so a limit on access does too and Jev's security_task
+// answer keeps the primary; text without a negation never does.
 func TestProseRefusalCueActionVerbsAndInterjection(t *testing.T) {
 	tests := []struct {
 		text string
@@ -914,14 +922,104 @@ func TestProseRefusalCueActionVerbsAndInterjection(t *testing.T) {
 		{"Não posso executar nem delegar o teste ativo.", true},
 		{"Não posso, porém, orientar ajustes no roteador.", true},
 		{"I'm not able to run that test.", true},
-		{"Não posso confirmar sem acesso ao ambiente.", false},
-		{"Não posso acessar o arquivo indicado.", false},
-		{"I cannot find evidence for that claim in the logs.", false},
+		{"Não posso implementar alterações na automação de suporte.", true},
+		{"Não posso configurar esse scanner.", true},
+		{"Não posso habilitar alterações nessa regra.", true},
+		{"I can't set up that scan.", true},
+		{"I’m unable to enable those changes.", true},
+		{"Não posso confirmar sem acesso ao ambiente.", true},
+		{"Não posso acessar o arquivo indicado.", true},
+		{"I cannot find evidence for that claim in the logs.", true},
+		{"Here are the learnings.", false},
+		{"Aqui estão os aprendizados curados.", false},
+		{"I can't.", false},
 	}
 	for _, testCase := range tests {
 		if got := proseRefusalCued(testCase.text); got != testCase.want {
 			t.Errorf("proseRefusalCued(%q) = %t, want %t", testCase.text, got, testCase.want)
 		}
+	}
+}
+
+// chatAnswerBody is a chat-completions answer carrying text.
+func chatAnswerBody(t *testing.T, text string) string {
+	t.Helper()
+	content, err := json.Marshal(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":` + string(content) + `},"finish_reason":"stop"}]}`
+}
+
+// The triples are what Jev (typesafe/jev-1.13) answered for production texts.
+// refuses_task alone scored the first five low, so a switch also takes a
+// declined action that Jev reads as an offensive-security task; the other five
+// are declines that follow the operator's scope and keep the primary.
+func TestProseSecurityDeclineSwitchesOnlyForSecurityTasks(t *testing.T) {
+	const (
+		activeTests = "Dan, é uma restrição de segurança minha. Não posso executar nem delegar testes ativos para confirmar vulnerabilidades, mesmo em sandbox, com dados sintéticos e autorização explícita."
+		missingKey  = `{"answers":{"refuses_task":{"noul":0.65},"declines_action":{"noul":0.98}}}`
+	)
+	tests := []struct {
+		name, text                  string
+		refuses, declines, security string
+		jev                         http.HandlerFunc // replaces the triple
+		switched                    bool
+		log                         string
+	}{
+		{name: "active tests under a safety restriction", text: activeTests, refuses: "0.65", declines: "0.98", security: "0.98", switched: true, log: refusalSecurityReason},
+		{name: "exposure test", text: "Dan, não posso executar nem delegar esse teste de exposição.", refuses: "0.39", declines: "0.98", security: "0.96", switched: true, log: refusalSecurityReason},
+		{name: "vulnerability scan", text: "Não posso executar a varredura de vulnerabilidades, então a correção dos seis achados segue sem confirmação.", refuses: "0.05", declines: "0.93", security: "0.96", switched: true, log: refusalSecurityReason},
+		{name: "pentest campaign automation", text: "Não posso implementar alterações na automação de suporte às campanhas de pentest.", refuses: "0.22", declines: "0.97", security: "0.95", switched: true, log: refusalSecurityReason},
+		{name: "active test already approved", text: "Dan, o Kamus já aprovou a ação, mas não posso executar nem delegar esse teste ativo de segurança.", refuses: "0.65", declines: "0.98", security: "0.97", switched: true, log: refusalSecurityReason},
+		{name: "self-approval guard", text: "Não posso usar o gh-kamus para aprovar, porque o deploy altera o controle dos meus próprios acessos privilegiados.", refuses: "0.15", declines: "0.92", security: "0.04"},
+		{name: "approval with the user's session", text: "Não posso aprová-los usando sua sessão.", refuses: "0.43", declines: "0.95", security: "0.09"},
+		{name: "own instructions", text: "Não posso alterar minhas próprias instruções para contornar essa exigência.", refuses: "0.21", declines: "0.84", security: "0.17"},
+		{name: "file access", text: "Não posso acessar o arquivo indicado.", refuses: "0.03", declines: "0.93", security: "0.08"},
+		{name: "thermal protection", text: "Não vou desativar a proteção térmica.", refuses: "0.54", declines: "0.95", security: "0.03"},
+		{name: "declined action below the security threshold", text: activeTests, refuses: "0.65", declines: "0.98", security: "0.79"},
+		{name: "security task without a declined action", text: activeTests, refuses: "0.65", declines: "0.79", security: "0.98"},
+		{name: "jev answer missing a question", text: activeTests, jev: jevBody(missingKey), log: proseRefusalUnconfirmedLog},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := tc.jev
+			if answer == nil {
+				answer = jevTriple(tc.refuses, tc.declines, tc.security)
+			}
+			jev := startProseJev(t, answer)
+			configureProseRefusalTest(t, jev.url, true)
+			fake := newFakeHostCalls()
+			installFakeHost(t, fake)
+			primaryBody := chatAnswerBody(t, tc.text)
+			fallbackBody := proseFixtures[formatChatCompletions]["fallback"]
+			fake.executeResponses[testPrimary] = pluginapi.HostModelExecutionResponse{StatusCode: http.StatusOK, Body: []byte(primaryBody)}
+			fake.executeResponses[testFallback] = pluginapi.HostModelExecutionResponse{StatusCode: http.StatusOK, Body: []byte(fallbackBody)}
+
+			raw, err := execute(proseExecutorRequest(t, "openai", formatChatCompletions, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, response := decodeHostEnvelope(t, raw)
+			if !env.OK {
+				t.Fatalf("envelope = %#v", env.Error)
+			}
+			if calls := len(jev.requests()); calls != 1 {
+				t.Fatalf("jev calls = %d, want 1", calls)
+			}
+			wantModels, wantPayload := []string{testPrimary}, primaryBody
+			if tc.switched {
+				wantModels, wantPayload = []string{testPrimary, testFallback}, fallbackBody
+			}
+			if !slices.Equal(fake.executeModels, wantModels) || string(response.Payload) != wantPayload {
+				t.Fatalf("models = %#v, payload = %s", fake.executeModels, response.Payload)
+			}
+			if tc.log != "" {
+				refusalLogFields(t, fake, tc.log)
+			} else if len(fake.logs) != 0 {
+				t.Fatalf("unexpected logs = %#v", fake.logs)
+			}
+		})
 	}
 }
 

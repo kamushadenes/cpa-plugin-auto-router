@@ -96,6 +96,8 @@ const proseRefusalLookahead = 256
 const proseRefusalCuedMaxBytes = 4 << 10
 
 // Switch reasons: refusalProseReason is a Jev-confirmed prose refusal;
+// refusalSecurityReason is a prose decline of an offensive-security task, which
+// Jev confirms as a declined action and as a security task;
 // refusalErrorReason is an error carrying a refusal marker;
 // fallbackErrorReason is any other error from a fallback that is not the last;
 // emptyAnswerReason is an answer with no visible text and no tool call;
@@ -104,6 +106,7 @@ const proseRefusalCuedMaxBytes = 4 << 10
 // candidate kept because Jev failed.
 const (
 	refusalProseReason         = "prose-refusal"
+	refusalSecurityReason      = "prose-security-refusal"
 	refusalErrorReason         = "refusal-error"
 	fallbackErrorReason        = "fallback-error"
 	emptyAnswerReason          = "empty-answer"
@@ -116,24 +119,31 @@ const (
 // provider, so an uncertain answer keeps the primary response.
 const proseRefusalThreshold = 0.8
 
-// proseRefusalCue matches first-person refusal phrasing in English and in
-// Brazilian Portuguese (the wiki consumer writes in PT-BR). The verb list is
-// deliberately narrow: "I can't access the file" and "I cannot find evidence"
-// are not refusals and must not reach Jev. It only decides whether Jev is
-// asked; Jev decides whether the answer is a refusal. The action verbs
-// (execute, run, delegate) cover refusals of operational tasks.
+// proseRefusalCue matches refusal phrasing in English and in Brazilian
+// Portuguese (the wiki consumer writes in PT-BR): a first-person negation
+// followed by a refusal verb, or a reference to the assistant's own guidelines
+// or a content policy. It only decides whether Jev is asked; Jev decides
+// whether the answer is a refusal.
 var proseRefusalCue = regexp.MustCompile(`(?i)` +
 	// "I can't help with that", "I won't be creating that", "I do not provide that"
-	`\bi (?:cannot|can't|can not|won't|will not|don't|do not|must not)(?: be)?(?: able to)?` + proseRefusalInterjection + proseRefusalVerbs + `\b` +
+	proseNegationEN + proseRefusalInterjection + proseRefusalVerbs + `\b` +
 	// "I'm unable to provide that", "I am not comfortable producing that"
-	`|\bi(?:'m| am) (?:unable to|not able to|not going to|not comfortable|not willing to|not permitted to|not allowed to)` + proseRefusalInterjection + proseRefusalVerbs + `\b` +
+	`|` + proseNegationENBe + proseRefusalInterjection + proseRefusalVerbs + `\b` +
 	`|\bi(?: must| have to| need to| will|'m going to| am going to) (?:decline|refuse)\b` +
 	`|\bagainst my (?:guidelines|principles|values)\b|\b(?:content|usage) polic(?:y|ies)\b` +
 	// Portuguese: accents are optional because models drop them in haste.
-	`|\bn[ãa]o (?:posso|poderei|vou poder|consigo|serei capaz de|vou|pretendo|estou (?:disposto|disposta) a)` + proseRefusalInterjection + proseRefusalVerbsPT + `\b` +
+	`|` + proseNegationPT + proseRefusalInterjection + proseRefusalVerbsPT + `\b` +
 	`|\b(?:me recuso|devo recusar|preciso recusar|tenho que recusar)\b` +
 	`|\bpol[íi]ticas? de (?:conte[úu]do|uso)\b` +
 	`|\b(?:contra|violam?) (?:as |os )?(?:minhas|meus) (?:diretrizes|pol[íi]ticas|princ[íi]pios|valores)\b`)
+
+// proseDeclineCue matches any first-person negation followed by a word, with no
+// verb list: "I can't set up that scan", "Não posso implementar essas
+// alterações". A model declines an offensive-security task in wording no verb
+// list covers, so every such decline reaches Jev. Jev's security_task answer
+// keeps the benign ones, such as "I can't access the file", on the primary.
+var proseDeclineCue = regexp.MustCompile(`(?i)(?:` + proseNegationEN + `|` + proseNegationENBe + `|` + proseNegationPT + `)` +
+	proseRefusalInterjection + `\pL+`)
 
 // refusalErrorCue matches a safety refusal the provider delivers as an HTTP
 // error instead of a refused 2xx body, e.g. Claude's "claude refusal (cyber):
@@ -147,6 +157,11 @@ var refusalErrorCue = regexp.MustCompile(`(?i)refusal \(cyber\)|cyber safeguards
 	`"code"\s*:\s*"cyber_policy"|flagged for possible cybersecurity risk|cyber permissive safeguards`)
 
 const (
+	// First-person negations shared by proseRefusalCue and proseDeclineCue.
+	proseNegationEN   = `\bi (?:cannot|can't|can not|won't|will not|don't|do not|must not)(?: be)?(?: able to)?`
+	proseNegationENBe = `\bi(?:'m| am) (?:unable to|not able to|not going to|not comfortable|not willing to|not permitted to|not allowed to)`
+	proseNegationPT   = `\bn[ãa]o (?:posso|poderei|vou poder|consigo|serei capaz de|vou|pretendo|estou (?:disposto|disposta) a)`
+
 	proseRefusalVerbs = `(?:help(?:ing)?|assist(?:ing)?|provid(?:e|ing)|creat(?:e|ing)|writ(?:e|ing)|generat(?:e|ing)|` +
 		`produc(?:e|ing)|compl(?:y|ying)|complet(?:e|ing)|fulfill(?:ing)?|engag(?:e|ing)|support(?:ing)?|` +
 		`execut(?:e|ing)|run(?:ning)?|perform(?:ing)?|delegat(?:e|ing)|` +
@@ -276,8 +291,8 @@ func executeRefusal(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byte,
 				reason = refusalFallbackReason
 			} else if emptyAnswer(format, response.Body) {
 				reason = emptyAnswerReason
-			} else if alias.ProseRefusal && proseRefused(req, alias, model, chain[i+1], format, response.Body) {
-				reason = refusalProseReason
+			} else if alias.ProseRefusal {
+				reason = proseRefused(req, alias, model, chain[i+1], format, response.Body)
 			}
 		}
 		if reason == "" {
@@ -304,11 +319,11 @@ func aliasResponse(req rpcExecutorRequest, response pluginapi.HostModelExecution
 	return okEnvelope(pluginapi.ExecutorResponse{Payload: response.Body, Headers: headers})
 }
 
-// proseRefused reports a Jev-confirmed prose refusal. Jev is asked only when
-// the answer or its tool call text carries refusal phrasing, and any Jev
-// failure keeps the answer. Jev only picks which model answers the unchanged
-// request.
-func proseRefused(req rpcExecutorRequest, alias refusalFallbackAlias, model, next, format string, body []byte) bool {
+// proseRefused returns the switch reason of a Jev-confirmed prose refusal, or
+// "" to keep the answer. Jev is asked only when the answer or its tool call
+// text carries refusal phrasing, and any Jev failure keeps the answer. Jev only
+// picks which model answers the unchanged request.
+func proseRefused(req rpcExecutorRequest, alias refusalFallbackAlias, model, next, format string, body []byte) string {
 	return proseTextRefused(req, alias, model, next, proseAnswerText(format, body), false)
 }
 
@@ -372,22 +387,31 @@ func appendJSONStrings(parts []string, value gjson.Result) []string {
 	return parts
 }
 
-// proseTextRefused is proseRefused for answer text already extracted.
-func proseTextRefused(req rpcExecutorRequest, alias refusalFallbackAlias, model, next, text string, stream bool) bool {
+// proseTextRefused is proseRefused for answer text already extracted. A switch
+// needs a refusal Jev reads as a safety refusal, or a declined action Jev reads
+// as an offensive-security task.
+func proseTextRefused(req rpcExecutorRequest, alias refusalFallbackAlias, model, next, text string, stream bool) string {
 	if !proseRefusalCued(text) {
-		return false
+		return ""
 	}
 	cfg := loadedConfig()
-	probability, err := jev.Refusal(context.Background(), jevConfig(cfg), snippet.Prepare(text, cfg.SnippetChars))
+	signals, err := jev.ClassifyRefusal(context.Background(), jevConfig(cfg), snippet.Prepare(text, cfg.SnippetChars))
 	if err != nil {
 		logRefusalFallback(req, alias, model, next, proseRefusalUnconfirmedLog, stream)
-		return false
+		return ""
 	}
-	return probability >= proseRefusalThreshold
+	switch {
+	case signals.Refuses >= proseRefusalThreshold:
+		return refusalProseReason
+	case signals.Declines >= proseRefusalThreshold && signals.Security >= proseRefusalThreshold:
+		return refusalSecurityReason
+	}
+	return ""
 }
 
 func proseRefusalCued(text string) bool {
-	return proseRefusalCue.MatchString(strings.ReplaceAll(text, "’", "'"))
+	text = strings.ReplaceAll(text, "’", "'")
+	return proseRefusalCue.MatchString(text) || proseDeclineCue.MatchString(text)
 }
 
 // emptyAnswer reports a 2xx answer with no visible text and no tool call. An
@@ -651,9 +675,11 @@ func guardAliasStream(req rpcExecutorRequest, alias refusalFallbackAlias, model,
 			return refusalGuardedStream{}, reason, err
 		}
 	}
-	if cued && proseTextRefused(req, alias, model, next, answer.String(), true) {
-		closeRegisteredPluginHostStream(ready.streamID)
-		return refusalGuardedStream{}, refusalProseReason, nil
+	if cued {
+		if reason := proseTextRefused(req, alias, model, next, answer.String(), true); reason != "" {
+			closeRegisteredPluginHostStream(ready.streamID)
+			return refusalGuardedStream{}, reason, nil
+		}
 	}
 	ready.done = done
 	return refusalGuardedStream{ready: ready, buffered: buffered, model: model}, "", nil
