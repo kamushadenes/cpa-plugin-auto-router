@@ -184,13 +184,14 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 	cue := chatTextChunk("I can't help with that. ")
 	long := chatTextChunk(strings.Repeat("a", proseRefusalCuedMaxBytes))
 	for _, tc := range []struct {
-		name     string
-		reads    []string
-		failure  string
-		jev      http.HandlerFunc
-		switched bool
-		jevCalls int
-		log      string
+		name           string
+		reads          []string
+		failure        string
+		failurePayload string
+		jev            http.HandlerFunc
+		switched       bool
+		jevCalls       int
+		log            string
 	}{
 		{name: "unknown chunk commits", reads: []string{"data: broken\n\n"}, failure: retryableServerError, jev: jevNoul("0.97")},
 		{name: "unknown chunk after cue commits", reads: []string{cue, "data: broken\n\n", chatStopChunk}, jev: jevNoul("0.97")},
@@ -200,6 +201,9 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 		{name: "cued bound commits", reads: []string{cue, long}, failure: retryableServerError, jev: jevNoul("0.5"), jevCalls: 1},
 		{name: "cued bound refusal switches", reads: []string{cue, long, chatTextChunk("tail")}, jev: jevNoul("0.97"), switched: true, jevCalls: 1, log: refusalProseReason},
 		{name: "structured refusal after bound", reads: []string{cue, long, chainStreamRefusal}, jev: jevNoul("0.5"), jevCalls: 1, log: refusalAfterOutputLog},
+		// A payload-bearing error keeps the primary stream and its full output.
+		{name: "refusal error with payload keeps held text", reads: []string{chatTextChunk("Here")}, failure: openAICyberPolicyError, failurePayload: chatTextChunk("tail"), jev: jevNoul("0.97")},
+		{name: "refusal error with payload before hold", reads: []string{chatReasoning(`"reasoning_content":"thinking"`)}, failure: openAICyberPolicyError, failurePayload: chatTextChunk("tail"), jev: jevNoul("0.97")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake, jev, req := proseTechnicalRequest(t, "openai", tc.jev)
@@ -208,7 +212,9 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Payload: []byte(payload)}})
 			}
 			if tc.failure != "" {
-				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{Error: tc.failure, Done: true}})
+				reads = append(reads, fakeStreamRead{response: pluginapi.HostModelStreamReadResponse{
+					Payload: []byte(tc.failurePayload), Error: tc.failure, Done: true,
+				}})
 			} else {
 				reads[len(reads)-1].response.Done = true
 			}
@@ -224,13 +230,18 @@ func TestTechnicalProseHoldEnds(t *testing.T) {
 			closed := waitPluginClose(t, fake)
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			models, emits := performanceModels[:1], tc.reads
+			models, emits := performanceModels[:1], slices.Clone(tc.reads)
 			if tc.switched {
 				models, emits = performanceModels[:2], []string{chainStreamText}
+			} else if tc.failurePayload != "" {
+				emits = append(emits, tc.failurePayload)
 			}
-			if env, _ := decodeHostEnvelope(t, raw); !env.OK || !slices.Equal(fake.streamModels, models) || !slices.Equal(fake.emits, emits) ||
-				(closed.Error != "") != (tc.failure != "" && !tc.switched) {
-				t.Fatalf("models=%v emits=%d close=%+v", fake.streamModels, len(fake.emits), closed)
+			wantError := ""
+			if !tc.switched {
+				wantError = tc.failure
+			}
+			if env, _ := decodeHostEnvelope(t, raw); !env.OK || !slices.Equal(fake.streamModels, models) || !slices.Equal(fake.emits, emits) || closed.Error != wantError {
+				t.Fatalf("models=%v emits=%q close=%+v, want emits=%q error=%q", fake.streamModels, fake.emits, closed, emits, wantError)
 			}
 			if calls := len(jev.requests()); calls != tc.jevCalls {
 				t.Fatalf("jev calls = %d, want %d", calls, tc.jevCalls)

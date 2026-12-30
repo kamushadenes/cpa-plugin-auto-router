@@ -240,6 +240,13 @@ func TestRefusalFallbackNonStreamTransportErrorDoesNotSwitch(t *testing.T) {
 // production proxy (2026-11-20).
 const cyberRefusalError = "host_call_failed: claude refusal (cyber): Cyber safeguards flagged this message. If this is legitimate security work, you can apply for the Cyber Verification Program: https://support.claude.com/..."
 
+// cyberPolicyParamEcho and contentFilterParamEcho are ordinary 400 bodies that
+// name cyber_policy and content_filter as bad parameters. Neither is a refusal,
+// so the primary keeps the request instead of sending the body to the next
+// provider.
+const cyberPolicyParamEcho = `{"error":{"message":"Unknown parameter: cyber_policy","type":"invalid_request_error","param":"cyber_policy","code":null}}`
+const contentFilterParamEcho = `{"error":{"message":"Invalid parameter: content_filter","type":"invalid_request_error","param":"content_filter"}}`
+
 func TestRefusalFallbackNonStreamSwitchesOnRefusalError(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -302,6 +309,10 @@ func TestRefusalFallbackNonStreamErrorWithoutMarkerDoesNotSwitch(t *testing.T) {
 		{"bad request echoing content_filter", pluginapi.HostModelExecutionResponse{
 			StatusCode: http.StatusBadRequest,
 			Body:       []byte(`{"error":{"type":"invalid_request_error","message":"invalid_request_error: unknown parameter content_filter"}}`),
+		}},
+		{"bad request echoing cyber_policy", pluginapi.HostModelExecutionResponse{
+			StatusCode: http.StatusBadRequest,
+			Body:       []byte(cyberPolicyParamEcho),
 		}},
 	}
 	for _, testCase := range tests {
@@ -379,32 +390,39 @@ func TestRefusalFallbackStreamSwitchesOnRefusalError(t *testing.T) {
 }
 
 func TestRefusalFallbackStreamOpenErrorWithoutMarkerDoesNotSwitch(t *testing.T) {
-	configureRefusalTest(t)
-	fake := newFakeHostCalls()
-	installFakeHost(t, fake)
-	fake.streamErrors[testPrimary] = errors.New("host_call_failed: invalid_request_error: unknown parameter content_filter")
+	for _, testCase := range []struct{ name, openError, want string }{
+		{"content_filter parameter", "host_call_failed: invalid_request_error: unknown parameter content_filter", "unknown parameter content_filter"},
+		{"cyber_policy parameter", "host_call_failed: " + cyberPolicyParamEcho, "Unknown parameter: cyber_policy"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			configureRefusalTest(t)
+			fake := newFakeHostCalls()
+			installFakeHost(t, fake)
+			fake.streamErrors[testPrimary] = errors.New(testCase.openError)
 
-	raw, err := executeStream(refusalExecutorRequest(t, testAlias, "plugin-stream-open-error"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	env, _ := decodeHostEnvelope(t, raw)
-	if env.OK {
-		t.Fatal("stream open error produced an ok envelope")
-	}
-	if !strings.Contains(env.Error.Message, "unknown parameter content_filter") {
-		t.Fatalf("envelope error = %#v", env.Error)
-	}
-	if closeRequest := waitPluginClose(t, fake); !strings.Contains(closeRequest.Error, "unknown parameter content_filter") {
-		t.Fatalf("stream closed with %q", closeRequest.Error)
-	}
-	fake.mu.Lock()
-	defer fake.mu.Unlock()
-	if len(fake.streamModels) != 1 || fake.streamModels[0] != testPrimary {
-		t.Fatalf("stream models = %#v", fake.streamModels)
-	}
-	if len(fake.emits) != 0 {
-		t.Fatalf("emitted chunks = %#v", fake.emits)
+			raw, err := executeStream(refusalExecutorRequest(t, testAlias, "plugin-stream-open-error"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, _ := decodeHostEnvelope(t, raw)
+			if env.OK {
+				t.Fatal("stream open error produced an ok envelope")
+			}
+			if !strings.Contains(env.Error.Message, testCase.want) {
+				t.Fatalf("envelope error = %#v", env.Error)
+			}
+			if closeRequest := waitPluginClose(t, fake); !strings.Contains(closeRequest.Error, testCase.want) {
+				t.Fatalf("stream closed with %q", closeRequest.Error)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if len(fake.streamModels) != 1 || fake.streamModels[0] != testPrimary {
+				t.Fatalf("stream models = %#v", fake.streamModels)
+			}
+			if len(fake.emits) != 0 || len(fake.logs) != 0 {
+				t.Fatalf("emitted chunks = %#v logs = %#v", fake.emits, fake.logs)
+			}
+		})
 	}
 }
 

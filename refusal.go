@@ -137,11 +137,14 @@ var proseRefusalCue = regexp.MustCompile(`(?i)` +
 
 // refusalErrorCue matches a safety refusal the provider delivers as an HTTP
 // error instead of a refused 2xx body, e.g. Claude's "claude refusal (cyber):
-// Cyber safeguards flagged this message". Only explicit refusal markers count,
-// so an ordinary 400 that echoes a parameter name such as content_filter never
-// sends the request to the fallback provider. Any other error is returned
-// unchanged.
-var refusalErrorCue = regexp.MustCompile(`(?i)refusal \(cyber\)|cyber safeguards|content_policy_violation`)
+// Cyber safeguards flagged this message", or OpenAI's cyber_policy error, "This
+// content was flagged for possible cybersecurity risk". Only explicit refusal
+// markers count: cyber_policy counts as the error's structured code, never as
+// bare text, so an ordinary 400 that echoes a parameter name such as
+// cyber_policy or content_filter never sends the request to the fallback
+// provider. Any other error is returned unchanged.
+var refusalErrorCue = regexp.MustCompile(`(?i)refusal \(cyber\)|cyber safeguards|content_policy_violation|` +
+	`"code"\s*:\s*"cyber_policy"|flagged for possible cybersecurity risk|cyber permissive safeguards`)
 
 const (
 	proseRefusalVerbs = `(?:help(?:ing)?|assist(?:ing)?|provid(?:e|ing)|creat(?:e|ing)|writ(?:e|ing)|generat(?:e|ing)|` +
@@ -562,6 +565,14 @@ func guardAliasStream(req rpcExecutorRequest, alias refusalFallbackAlias, model,
 	technical := alias.technical
 	onError := func(err error) string {
 		if technical {
+			// An error chunk that also carried payload keeps the stream, as
+			// technicalFailure does: that payload is already the client's answer.
+			if chunk, ok := errors.AsType[*streamChunkError](err); ok && chunk.hasPayload {
+				return ""
+			}
+			if refusalErrorCue.MatchString(err.Error()) {
+				return refusalErrorReason
+			}
 			if technicalFailure(0, nil, err) {
 				return technicalReason
 			}
@@ -627,9 +638,13 @@ func guardAliasStream(req rpcExecutorRequest, alias refusalFallbackAlias, model,
 		}
 		payload, done, err = readHostStreamChunk(ready.streamID)
 		if err != nil {
+			if len(payload) > 0 {
+				buffered = append(buffered, payload)
+				bufferedBytes += len(payload)
+			}
 			closeRegisteredPluginHostStream(ready.streamID)
 			reason := onError(err)
-			if reason == "" && holding {
+			if reason == "" && (holding || len(payload) > 0) {
 				// Without the hold this answer would already have reached the client.
 				return refusalGuardedStream{ready: ready, buffered: buffered, model: model, err: err}, "", nil
 			}
