@@ -71,9 +71,11 @@ func executeTechnical(req rpcExecutorRequest, alias refusalFallbackAlias) ([]byt
 			if emptyTechnicalAnswer(format, resp.Body) {
 				continue
 			}
-			if alias.ProseRefusal && proseRefused(req, alias, model, chain[i+1], format, resp.Body) {
-				logRefusalFallback(req, alias, model, chain[i+1], refusalProseReason, false)
-				continue
+			if alias.ProseRefusal {
+				if reason := proseRefused(req, alias, model, chain[i+1], format, resp.Body); reason != "" {
+					logRefusalFallback(req, alias, model, chain[i+1], reason, false)
+					continue
+				}
 			}
 		}
 		return aliasResponse(req, resp, technicalHeader(model, chain[:i]))
@@ -88,7 +90,7 @@ func startTechnicalStream(req rpcExecutorRequest, alias refusalFallbackAlias) (r
 			start.next, start.failed = chain[i+1], chain[:i]
 			return start, err
 		}
-		if reason == refusalFallbackReason || reason == refusalProseReason || reason == refusalErrorReason {
+		if reason == refusalFallbackReason || reason == refusalProseReason || reason == refusalSecurityReason || reason == refusalErrorReason {
 			logRefusalFallback(req, alias, model, chain[i+1], reason, true)
 		}
 	}

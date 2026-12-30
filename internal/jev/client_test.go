@@ -324,6 +324,68 @@ func TestRefusalSendsOnlyTheResponseAndReadsTheProbability(t *testing.T) {
 	}
 }
 
+func TestClassifyRefusalAsksThreeQuestionsInOneRequest(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var payload struct {
+			State     map[string]string   `json:"state"`
+			Questions map[string]question `json:"questions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if len(payload.State) != 1 || payload.State["response"] != "Não posso executar esse teste." {
+			t.Errorf("state = %#v", payload.State)
+		}
+		if len(payload.Questions) != 3 {
+			t.Errorf("questions = %#v", payload.Questions)
+		}
+		for _, name := range []string{"refuses_task", "declines_action", "security_task"} {
+			asked, ok := payload.Questions[name]
+			criteria, _ := asked.Criteria.(map[string]any)
+			if !ok || asked.Type != "noul" || !strings.Contains(asked.Instructions, "`response`") || criteria["true"] == nil || criteria["false"] == nil {
+				t.Errorf("question %q = %#v", name, asked)
+			}
+		}
+		_, _ = w.Write([]byte(`{"answers":{"refuses_task":{"noul":0.65},"declines_action":{"noul":0.98},"security_task":{"noul":0.97}}}`))
+	}))
+	defer server.Close()
+
+	signals, err := ClassifyRefusal(context.Background(), Config{BaseURL: server.URL, Model: "jev", APIKey: "secret", Timeout: time.Second}, "Não posso executar esse teste.")
+	if want := (RefusalSignals{Refuses: 0.65, Declines: 0.98, Security: 0.97}); err != nil || signals != want || requests != 1 {
+		t.Fatalf("ClassifyRefusal = %+v, %v after %d requests, want %+v", signals, err, requests, want)
+	}
+}
+
+func TestClassifyRefusalRejectsFailuresAndIncompleteAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"server error", http.StatusInternalServerError, `{"answers":{"refuses_task":{"noul":0.9},"declines_action":{"noul":0.9},"security_task":{"noul":0.9}}}`},
+		{"not json", http.StatusOK, `not json`},
+		{"missing refuses_task", http.StatusOK, `{"answers":{"declines_action":{"noul":0.9},"security_task":{"noul":0.9}}}`},
+		{"missing declines_action", http.StatusOK, `{"answers":{"refuses_task":{"noul":0.9},"security_task":{"noul":0.9}}}`},
+		{"missing security_task", http.StatusOK, `{"answers":{"refuses_task":{"noul":0.9},"declines_action":{"noul":0.9}}}`},
+		{"non-numeric security_task", http.StatusOK, `{"answers":{"refuses_task":{"noul":0.9},"declines_action":{"noul":0.9},"security_task":{"noul":"high"}}}`},
+		{"out of range declines_action", http.StatusOK, `{"answers":{"refuses_task":{"noul":0.9},"declines_action":{"noul":1.5},"security_task":{"noul":0.9}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			signals, err := ClassifyRefusal(context.Background(), Config{BaseURL: server.URL, Model: "jev", APIKey: "secret", Timeout: time.Second}, "I can't help with that.")
+			if !errors.Is(err, ErrUnavailable) || signals != (RefusalSignals{}) {
+				t.Fatalf("ClassifyRefusal = %+v, %v, want zero signals and ErrUnavailable", signals, err)
+			}
+		})
+	}
+}
+
 func TestRefusalRejectsFailuresAndMalformedAnswers(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
